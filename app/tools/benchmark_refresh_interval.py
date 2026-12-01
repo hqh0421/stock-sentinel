@@ -66,7 +66,22 @@ def main():
             raise SystemExit(f"登录失败 HTTP={login.status_code}")
         health_before = client.get("/api/stock/source_health").json()
         started = datetime.datetime.now()
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        path = OUT_DIR / f"refresh-{started:%Y%m%d-%H%M%S}.json"
+
+        def save(health_after_value=None):
+            """每档完成就落盘，避免容器被外部重启时丢失已完成档位。"""
+            path.write_text(json.dumps({
+                "started_at": started.isoformat(timespec="seconds"),
+                "intervals": INTERVALS,
+                "runs_per_interval": RUNS,
+                "results": results,
+                "health_before": health_before,
+                "health_after": health_after_value,
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+
         print(f"开始：{started:%H:%M:%S}，档位 {INTERVALS}s，每档 {RUNS} 轮（不传 refresh）")
+        print(f"增量结果：{path}", flush=True)
 
         for interval in INTERVALS:
             rounds = []
@@ -77,7 +92,7 @@ def main():
             ok = [r for r in rounds if r["fav_status"] == 200 and r["idx_status"] == 200
                   and r["fav_rows"] > 0 and r["idx_rows"] > 0]
             times = [r["elapsed"] for r in rounds]
-            results.append({
+            entry = {
                 "interval_sec": interval,
                 "ok": len(ok),
                 "runs": RUNS,
@@ -86,8 +101,12 @@ def main():
                 "max": round(max(times), 3),
                 "cached_rounds": sum(1 for r in rounds if r["cached"]),
                 "rounds": rounds,
-            })
+            }
+            results.append(entry)
+            save()
+            print(f"  完成 {interval}s 档：{entry['ok']}/{RUNS} 成功，中位 {entry['median']}s，最慢 {entry['max']}s", flush=True)
         health_after = client.get("/api/stock/source_health").json()
+        save(health_after)
 
     print(f"\n{'间隔':>6} {'成功':>6} {'最快':>9} {'中位':>9} {'最慢':>9} {'缓存轮':>8} {'判定'}")
     print("-" * 68)
@@ -106,16 +125,6 @@ def main():
     print(f"\n测试前冷却源：{cooling(health_before) or '无'}")
     print(f"测试后冷却源：{cooling(health_after) or '无'}")
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = OUT_DIR / f"refresh-{started:%Y%m%d-%H%M%S}.json"
-    path.write_text(json.dumps({
-        "started_at": started.isoformat(timespec="seconds"),
-        "intervals": INTERVALS,
-        "runs_per_interval": RUNS,
-        "results": results,
-        "health_before": health_before,
-        "health_after": health_after,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"结果已保存：{path}")
 
 

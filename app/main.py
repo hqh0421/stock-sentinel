@@ -154,6 +154,12 @@ async def security_headers_middleware(request, call_next):
     if request.url.path.startswith("/api/"):
         # 接口响应（含持仓、配置、会话状态）一律不落浏览器缓存
         response.headers.setdefault("Cache-Control", "no-store")
+    elif request.url.path.startswith("/static/"):
+        # 前端静态文件允许协商缓存但禁止"免检缓存"：浏览器每次必须带
+        # If-None-Match 回源验证（文件没变回 304，代价极小）。
+        # 否则改了 app.js 后浏览器启发式缓存继续跑旧版——2026-12-01 实际踩过：
+        # 旧 JS 绑定已删除的 #autoToggle 抛错，整个 init 挂死（时钟/轮询/表格全灭）。
+        response.headers.setdefault("Cache-Control", "no-cache")
     return response
 
 

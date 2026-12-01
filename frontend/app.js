@@ -191,26 +191,69 @@ let accountCache = null;  // 账户快照：可用现金 + 真实仓位，用于
 let tradesCache = [];     // /api/stock/trades 交易流水（对话记账留痕）
 let tradesSummary = null; // 已实现盈亏等汇总
 let preferSource = "amazingdata";
-let autoTimer = null;
-const AUTO_REFRESH_KEY = "monitor_auto_refresh"; // 自动刷新开关持久化，跨页面/刷新不丢失
-const SIDEBAR_KEY = "monitor_sidebar_collapsed";  // 侧栏收起状态持久化
+/* ---------------- 自适应自动刷新引擎（常开，无开关） ----------------
+ * 固定 30s 的问题：网络好时白等，网络差时请求堆积。改成 AIMD 自适应：
+ * - 成功且快（<5s）→ 每轮加速 1s，收敛到下限 15s（后端快照缓存 20s/指数 10s，
+ *   间隔再短也拿不到新数据，15s 是"能看到新数据"的下限）
+ * - 失败或单轮耗时 >8s → 间隔 ×1.5 指数退避，上限 60s，不给吃紧的源加压
+ * - 上轮未完成时不叠加请求（跳过本轮），避免轮询本身造成排队
+ * 顶栏 #refreshIntervalLabel 实时显示当前间隔。 */
+const REFRESH_MIN_MS = 15000;
+const REFRESH_MAX_MS = 60000;
+let refreshDelay = REFRESH_MIN_MS;
+let refreshTimer = null;
+let refreshBusy = false;
+let lastQuoteOkAt = 0;       // 最近一次成功拉到行情的时间戳
 function markQuoteUpdated() {
-  // 行情刷新指示：loadFavorites / loadIndices 成功后调用
+  // 时间显示由每秒时钟实时渲染（见下方 startClock），这里只记录成功时刻
+  lastQuoteOkAt = Date.now();
+}
+const SIDEBAR_KEY = "monitor_sidebar_collapsed";  // 侧栏收起状态持久化
+function refreshClockTick() {
   const el = qs("#updatedAt");
   if (el) el.textContent = new Date().toTimeString().slice(0, 8);
 }
-function startAutoRefresh() {
-  if (autoTimer) return;
-  autoTimer = setInterval(async () => {
-    // 自动轮询不传 refresh：批量行情源（星耀/腾讯）本身就是实时的，
-    // 强刷会触发东财全市场快照这类高成本兜底，30 秒一次会把源打挂
-    await Promise.allSettled([loadFavorites(false), loadIndices()]);
-  }, 30000);
-  const t = qs("#autoToggle"); if (t) t.checked = true;
+function startClock() {
+  refreshClockTick();
+  setInterval(refreshClockTick, 1000);  // 行情旁的时间：实时秒级跳动，不再跟着 30s 刷新走
 }
-function stopAutoRefresh() {
-  if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
-  const t = qs("#autoToggle"); if (t) t.checked = false;
+function scheduleNextRefresh(ms) {
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(autoRefreshTick, ms);
+}
+function updateRefreshBadge() {
+  const el = qs("#refreshIntervalLabel");
+  if (el) el.textContent = Math.round(refreshDelay / 1000) + "s";
+  const box = qs("#refreshStatus");
+  if (box) box.title = `自动刷新按网络质量自适应：当前间隔 ${Math.round(refreshDelay / 1000)} 秒` +
+    (lastQuoteOkAt ? `，最近成功 ${new Date(lastQuoteOkAt).toTimeString().slice(0, 8)}` : "");
+}
+async function autoRefreshTick() {
+  if (refreshBusy) { scheduleNextRefresh(5000); return; }  // 上轮未完，5s 后重查，绝不并发叠加
+  refreshBusy = true;
+  const started = performance.now();
+  let failed = false;
+  try {
+    // 自动轮询不传 refresh：批量行情源（星耀/腾讯）本身就是实时的，
+    // 强刷会触发东财全市场快照这类高成本兜底，会把源打挂
+    const results = await Promise.allSettled([loadFavorites(false), loadIndices()]);
+    failed = results.some(r => r.status === "rejected");
+  } catch (e) { failed = true; }
+  const elapsed = performance.now() - started;
+  refreshBusy = false;
+  const prev = refreshDelay;
+  if (failed || elapsed > 8000) {
+    refreshDelay = Math.min(REFRESH_MAX_MS, Math.round(refreshDelay * 1.5));
+  } else if (elapsed < 5000) {
+    refreshDelay = Math.max(REFRESH_MIN_MS, refreshDelay - 1000);
+  }
+  if (refreshDelay !== prev) updateRefreshBadge();
+  scheduleNextRefresh(refreshDelay);
+}
+function startAutoRefresh() {
+  if (refreshTimer) return;
+  scheduleNextRefresh(refreshDelay);
+  updateRefreshBadge();
 }
 let lastPrices = {};        // 用于价格闪动
 let alertRulesCache = {};
@@ -565,7 +608,7 @@ function renderPositionSummary() {
     ? `由 ${accountCache.trade_count || 0} 笔交易流水逐笔算出：Σ(卖价 − 成本)×股数 − 费用。比反推值可信，不受出入金影响`
     : "已实现盈亏 ≈ 持仓成本 + 可用现金 − 本金；负数主要为历史割肉亏损（估算值，在「分析顾问」里报过成交后会切换为记账值）";
   const items = [
-    ["持仓市值", yuan(mv), "", "按最新价 × 持股数累计。自动刷新开启时每 30 秒随行情重算；盘中股价不跳动时数字不变是正常的"],
+    ["持仓市值", yuan(mv), "", "按最新价 × 持股数累计。自动刷新常开（15~60 秒自适应），每轮随行情重算；盘中股价不跳动时数字不变是正常的"],
     ["持仓成本", yuan(tc), ""],
     ["浮动盈亏", (pl >= 0 ? "+" : "") + yuan(pl), clsOf(pl)],
     ["总收益率", signOf(totalPlp) + fmt(totalPlp) + "%", clsOf(totalPlp), totalTip],
@@ -1302,18 +1345,7 @@ function bindEvents() {
       showToast("已刷新", "行情已更新", "info");
     } finally { setBusy(btn, false); }
   });
-  // 自动刷新（每30秒全局刷新自选行情+指数；状态持久化到 localStorage，换页/刷新后自动恢复）
-  qs("#autoToggle").addEventListener("change", e => {
-    if (e.target.checked) {
-      startAutoRefresh();
-      localStorage.setItem(AUTO_REFRESH_KEY, "1");
-      showToast("自动刷新开启", "每 30 秒刷新行情", "info");
-    } else {
-      stopAutoRefresh();
-      localStorage.removeItem(AUTO_REFRESH_KEY);
-      showToast("自动刷新已关闭", "", "info");
-    }
-  });
+  // 自动刷新常开（无开关）：startAutoRefresh 在 init 里无条件启动，间隔随网络自适应
   // 帮助
   qs("#helpBtn").addEventListener("click", () => qs("#helpMask").classList.remove("hidden"));
   qs("#helpClose").addEventListener("click", () => qs("#helpMask").classList.add("hidden"));
@@ -1603,8 +1635,8 @@ function setInitialLoading() {
 }
 async function init() {
   bindEvents();
-  // 恢复自动刷新开关（上次开启过则自动继续）
-  try { if (localStorage.getItem(AUTO_REFRESH_KEY) === "1") startAutoRefresh(); } catch (e) {}
+  startClock();          // 行情时间实时秒级跳动
+  startAutoRefresh();    // 自动刷新常开：网络快收敛到 15s，网络差退避到 60s
   setInitialLoading();
   markQuoteUpdated();
   // 这几个请求彼此没有依赖，必须并发：串行 await 会把各自的耗时累加，

@@ -143,12 +143,11 @@
         <span class="hidden md:inline-flex items-center gap-1.5 text-[12px] text-ink-muted">
           <span class="dot bg-down"></span> 数据源 <b id="topSource" class="text-ink">星耀数智</b>
         </span>
-        <label class="flex items-center gap-2 text-[12px] text-ink-muted cursor-pointer select-none">
-          <input id="autoToggle" type="checkbox" class="accent-brand-500 w-4 h-4" />
-          自动刷新
-        </label>
+        <span class="inline-flex items-center gap-1.5 text-[12px] text-ink-muted" id="refreshStatus" title="自动刷新按网络质量自适应：快则最快 15 秒一轮，慢则退避到 60 秒">
+          <span class="dot bg-down"></span> 自动刷新 <b id="refreshIntervalLabel" class="text-ink">15s</b>
+        </span>
         <button id="refreshBtn" class="px-3 py-1.5 rounded-lg bg-brand-50 text-brand-600 text-[13px] font-semibold hover:bg-brand-100">刷新行情</button>
-        <span class="text-[12px] text-ink-faint kbox" title="最近一次行情刷新时间；自动刷新开启时每 30 秒更新一次">行情 <b id="updatedAt" class="text-ink">--:--:--</b></span>
+        <span class="text-[12px] text-ink-faint kbox" title="本机实时时间（秒级跳动）；自动刷新常开，按网络质量 15~60 秒自适应一轮">行情 <b id="updatedAt" class="text-ink">--:--:--</b></span>
         <button id="helpBtn" class="w-8 h-8 rounded-lg border border-line text-ink-muted hover:bg-brand-50" title="交互说明">?</button>
       </div>
     </header>
@@ -1141,7 +1140,7 @@
     </div>
     <ul class="text-[13px] space-y-2 text-ink-muted list-disc pl-5">
       <li>左侧导航在 <b>总览 / 自选股 / 计算器 / 策略 / 回测 / 设置</b> 间切换（无刷新）。</li>
-      <li>顶栏 <b>刷新行情</b> 拉取实时数据；开启 <b>自动刷新</b> 后每 30 秒自动刷新自选行情与指数（价格变动会闪烁涨跌色）。开关状态会被记住，切换页面或刷新浏览器后仍保持。</li>
+      <li>顶栏 <b>刷新行情</b> 手动拉取实时数据；<b>自动刷新常开</b>（无开关），间隔按网络质量自适应：响应快时逐步加快到 15 秒一轮，响应慢或失败时退避到最长 60 秒。顶栏会显示当前间隔，价格变动会闪烁涨跌色。</li>
       <li>涨=红、跌=绿（A股习惯）。成交额、持仓盈亏来自实时行情与本地持仓。</li>
       <li>总览或自选页 <b>点击任意股票</b> 从右侧滑出 <b>个股详情抽屉</b>（K线+指标+持仓+信号+买卖点），按 Esc / 点遮罩关闭。</li>
       <li>自选页可 <b>加入/移除自选</b>；计算器随输入 <b>实时计算</b> 保本买回价。</li>
@@ -1161,7 +1160,7 @@
 <div id="toast" class="fixed top-4 right-4 z-[70] space-y-2 w-[320px]"></div>
 
 <script src="/static/api.js"></script>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=20261201-adaptive"></script>
 <script src="/static/agent.js"></script>
 <script src="/static/ops.js"></script>
 <script src="/static/admin.js"></script>
