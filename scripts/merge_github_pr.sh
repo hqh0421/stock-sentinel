@@ -38,7 +38,10 @@ if [ "$MODE" = "--auto" ] || [ "$MODE" = "--dry-run" ]; then
   CANDIDATES=$(git log --reverse --format='%H%x09%s' "$SYNCED..$GH_HEAD" \
     | awk -F'\t' '$2 !~ /^sync:/ {print $1}')
   if [ -z "$CANDIDATES" ]; then
-    echo "==> 没有需要回流的 PR 提交（GitHub HEAD: ${GH_HEAD:0:7}）"
+    # 远端只有 sync: 提交（另一个工作区发版产生的）时，内容本地必然已包含，
+    # 不需要 cherry-pick；但必须推进标记，否则发版会被「未回流」检查永久卡住。
+    echo "==> 没有需要回流的 PR 提交；同步标记推进到 ${GH_HEAD:0:7}（远端仅含 sync 提交）"
+    echo "$GH_HEAD" > "$MARKER"
     exit 0
   fi
   echo "==> 候选提交："

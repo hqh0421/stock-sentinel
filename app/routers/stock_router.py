@@ -19,6 +19,7 @@ from ..core.context import current_user_id, resolve_user_id
 from ..core import decision_rules
 from ..services import allocation_service, pool_classifier, proposal_service
 from ..services.alert_service import QUIET_END_DEFAULT, QUIET_START_DEFAULT, parse_hhmm
+from ..services.lhb_service import lhb_service
 from ..services.notification_channels import recipient_key as notification_recipient_key
 from ..services.stock_service import stock_service
 from ..services.trade_ledger import trade_ledger
@@ -711,6 +712,55 @@ def get_sentiment_history():
         raise HTTPException(status_code=500, detail=f"情绪历史获取失败：{exc}")
 
 
+@router.get("/stock/lhb")
+def get_lhb(date: Optional[str] = None, force: bool = False):
+    """龙虎榜明细：净买/净卖、上榜原因、机构解读、上榜后 1/2/5/10 日表现。
+
+    盘后才有数据；非交易日或当天未公布时自动回退到最近有数据的交易日。
+    """
+    try:
+        return lhb_service.get_lhb(date=date, force=force)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("lhb_endpoint_failed error=%r", exc)
+        return {"ok": False, "error": str(exc), "items": []}
+
+
+@router.get("/stock/hot_rank")
+def get_hot_rank(force: bool = False):
+    """东方财富个股人气榜 Top 100（实时，5 分钟缓存）。"""
+    try:
+        return lhb_service.get_hot_rank(force=force)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("hot_rank_endpoint_failed error=%r", exc)
+        return {"ok": False, "error": str(exc), "items": []}
+
+
+@router.get("/stock/prev_limit_up")
+def get_prev_limit_up(date: Optional[str] = None, force: bool = False):
+    """昨日涨停股今日表现：晋级/断板与连板分布，判断接力是否延续。"""
+    try:
+        return lhb_service.get_prev_limit_up(date=date, force=force)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("prev_limit_up_endpoint_failed error=%r", exc)
+        return {"ok": False, "error": str(exc), "items": []}
+
+
+@router.get("/stock/capital/{code}")
+def get_stock_capital(code: str, detail_limit: int = 1):
+    """个股资金三件套：主力资金流 + 龙虎榜历史/席位 + 人气排名趋势。
+
+    三项互相独立，任一失败不影响其它项；detail_limit 控制回溯几次上榜的席位明细。
+    """
+    try:
+        return lhb_service.get_stock_capital(code, detail_limit=detail_limit)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("stock_capital_endpoint_failed code=%s error=%r", code, exc)
+        return {"ok": False, "code": code, "error": str(exc), "money_flow": {}, "lhb": {}, "hot": {}}
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("情绪历史获取失败")
+        raise HTTPException(status_code=500, detail=f"情绪历史获取失败：{exc}")
+
+
 @router.get("/stock/industry_valuation")
 def get_industry_valuation(code: str):
     """行业估值中枢：这只票在**自己行业**里贵不贵（不跨行业比较 PE/PB）。"""
@@ -1285,8 +1335,11 @@ def _apply_proposal(pl: Dict[str, Any]) -> Dict[str, Any]:
     price = trade.get("price")
     if not code or not side or shares in (None, ""):
         raise ValueError("交易指令缺少 code/side/shares")
-    result = trade_ledger.apply_trade(code, side, shares, price,
-                                      note=str(trade.get("note") or "建议单执行"))
+    note = str(trade.get("note") or "建议单执行").strip()
+    case_id = pl.get("eval_case_id") or pl.get("case_id")
+    if case_id not in (None, ""):
+        note = f"eval_case_id={case_id}" + (f" | {note}" if note else "")
+    result = trade_ledger.apply_trade(code, side, shares, price, note=note)
     if isinstance(result, dict) and not result.get("ok", True):
         raise ValueError(f"台账写入失败：{result.get('error') or result}")
     return result

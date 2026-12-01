@@ -29,7 +29,7 @@ DEFAULT_DB_PATH = BASE_DIR / "config" / "app.db"
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -193,6 +193,42 @@ CREATE TABLE IF NOT EXISTS time_stop_overrides (
     days       INTEGER NOT NULL DEFAULT 0,
     meta       TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL DEFAULT ''
+);
+
+-- Agent 评测：生成时只写 cases，判卷时只写 outcomes。
+-- 两表分开是为了让「答案冻结」和「结果揭盲」在数据结构上就隔离。
+CREATE TABLE IF NOT EXISTS agent_eval_cases (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    as_of          TEXT    NOT NULL,
+    scenario       TEXT    NOT NULL DEFAULT 'eval',
+    question       TEXT    NOT NULL DEFAULT '',
+    context        TEXT    NOT NULL DEFAULT '{}',
+    answer         TEXT    NOT NULL DEFAULT '{}',
+    events         TEXT    NOT NULL DEFAULT '[]',
+    answer_hash    TEXT    NOT NULL,
+    input_hash     TEXT    NOT NULL,
+    model          TEXT    NOT NULL DEFAULT '',
+    prompt_version TEXT    NOT NULL DEFAULT '',
+    code_commit    TEXT    NOT NULL DEFAULT '',
+    valid_until    TEXT    NOT NULL DEFAULT '',
+    created_at     TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_eval_cases_user_time ON agent_eval_cases(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS agent_eval_outcomes (
+    case_id           INTEGER PRIMARY KEY REFERENCES agent_eval_cases(id) ON DELETE CASCADE,
+    source            TEXT    NOT NULL DEFAULT 'ledger',
+    realized_pnl      REAL,
+    future_return     REAL,
+    benchmark_return  REAL,
+    hit               INTEGER,
+    executable        INTEGER NOT NULL DEFAULT 0,
+    rule_compliant    INTEGER NOT NULL DEFAULT 1,
+    score             REAL,
+    detail            TEXT    NOT NULL DEFAULT '{}',
+    evaluator_version TEXT    NOT NULL DEFAULT 'v1',
+    created_at        TEXT    NOT NULL
 );
 """
 

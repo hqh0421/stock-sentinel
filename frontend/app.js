@@ -782,6 +782,68 @@ function renderIndustryVal(iv) {
   return html;
 }
 
+function renderStockCapital(data) {
+  const el = qs("#dCapital");
+  if (!el) return;
+  if (!data || !data.ok) {
+    el.innerHTML = `<span class="text-ink-faint">${esc((data && data.summary) || "资金数据暂不可用")}</span>`;
+    return;
+  }
+  const money = data.money_flow || {};
+  const lhb = data.lhb || {};
+  const hot = data.hot || {};
+  const netCls = (v) => (v == null ? "text-ink-muted" : v > 0 ? "text-up" : v < 0 ? "text-down" : "text-ink-muted");
+  const amt = (v) => (v == null ? "-" : fmtAmount(v));
+
+  let html = `<div class="space-y-2.5">`;
+
+  // 主力资金
+  if (money.ok) {
+    const recent = (money.recent || []).slice(0, 5).map((r) => {
+      const v = r.main_net_in;
+      return `<span class="kbox ${netCls(v)}">${esc(String(r.date || "").slice(5))} ${amt(v)}</span>`;
+    }).join("　");
+    html += `<div class="rounded-xl border border-line px-3 py-2">`
+      + `<div class="text-[11.5px] text-ink-muted">主力资金 · 近5日合计 <b class="${netCls(money.net_sum)}">${amt(money.net_sum)}</b></div>`
+      + `<div class="text-[11px] mt-1">${recent}</div></div>`;
+  } else {
+    html += `<div class="rounded-xl border border-line px-3 py-2 text-[11.5px] text-ink-faint">主力资金：${esc(money.reason || "暂无")}</div>`;
+  }
+
+  // 龙虎榜
+  if (lhb.ok) {
+    const detail = (lhb.details || [])[0];
+    let seatLine = "";
+    if (detail) {
+      const buys = (detail.buy_seats || []).slice(0, 3)
+        .map((s) => `${esc(s.name || "—")}（${amt(s.net)}）`).join("、");
+      const sells = (detail.sell_seats || []).slice(0, 3)
+        .map((s) => `${esc(s.name || "—")}（${amt(s.net)}）`).join("、");
+      seatLine = `<div class="text-[11px] mt-1 text-ink-muted">${esc(detail.date || "")} · ${esc(detail.reason || "—")}</div>`
+        + (buys ? `<div class="text-[11px] mt-0.5">买入：${buys}</div>` : "")
+        + (sells ? `<div class="text-[11px]">卖出：${sells}</div>` : "");
+    }
+    html += `<div class="rounded-xl border border-line px-3 py-2">`
+      + `<div class="text-[11.5px] text-ink-muted">龙虎榜 · 历史上榜 <b class="text-ink">${lhb.count ?? 0}</b> 次</div>`
+      + seatLine + `</div>`;
+  } else {
+    html += `<div class="rounded-xl border border-line px-3 py-2 text-[11.5px] text-ink-faint">龙虎榜：${esc(lhb.reason || "暂无记录")}</div>`;
+  }
+
+  // 人气
+  if (hot.ok) {
+    const d = hot.rank_delta;
+    const deltaTxt = d == null ? "" : `（30日${d > 0 ? "上升" : d < 0 ? "下降" : "持平"} ${Math.abs(d)} 名）`;
+    html += `<div class="rounded-xl border border-line px-3 py-2">`
+      + `<div class="text-[11.5px] text-ink-muted">东财人气 · 当前第 <b class="text-ink">${hot.latest_rank ?? "-"}</b> 名${esc(deltaTxt)}</div></div>`;
+  } else {
+    html += `<div class="rounded-xl border border-line px-3 py-2 text-[11.5px] text-ink-faint">人气：${esc(hot.reason || "暂无")}</div>`;
+  }
+
+  html += `</div>`;
+  el.innerHTML = html;
+}
+
 async function openDetail(secID) {
   const fav = favoritesCache.find(x => x.secID === secID);
   if (!fav) return;
@@ -827,6 +889,15 @@ async function openDetail(secID) {
     ["振幅", amp != null ? fmt(amp) + "%" : "-"],
   ];
   qs("#dMetrics").innerHTML = metrics.map(([k, v]) => `<div class="rounded-xl bg-brand-50/60 p-2.5"><div class="text-[11px] text-ink-muted">${k}</div><div class="mt-0.5 font-bold kbox">${v}</div></div>`).join("");
+
+  // 资金动向（个股粒度）：主力资金流 + 龙虎榜历史/席位 + 人气趋势
+  qs("#dCapital").innerHTML = `<span class="text-ink-faint">加载中…</span>`;
+  try {
+    const cap = await fetchJSON(`/api/stock/capital/${encodeURIComponent(secID)}`);
+    renderStockCapital(cap);
+  } catch (e) {
+    qs("#dCapital").innerHTML = `<span class="text-ink-faint">资金数据暂不可用</span>`;
+  }
 
   // 策略信号（来自监控缓存）
   const mon = monitorCache.find(x => x.secID === secID);
@@ -1657,3 +1728,140 @@ async function init() {
   window.__app = { loadFavorites, loadMonitor, loadIndices, runBacktest, loadBacktestOptions, loadTrades };
 }
 init();
+
+/* ---------------- 资金动向：龙虎榜 / 昨日涨停 / 人气榜 ---------------- */
+/* 数据源：东方财富（akshare `_em` 接口，与行情链路同源）。放在 init 之后独立加载，
+   避免盘后接口（龙虎榜会按日回退，最慢约 1~2 秒）拖慢首屏。 */
+const FUND_FLOW_TABS = {
+  lhb: { url: "/api/stock/lhb", label: "龙虎榜" },
+  prev: { url: "/api/stock/prev_limit_up", label: "昨日涨停" },
+  hot: { url: "/api/stock/hot_rank", label: "人气榜" },
+};
+const fundFlowState = { tab: "lhb", cache: {}, loading: {} };
+
+function fundFlowPct(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return `<span class="text-ink-faint">-</span>`;
+  const cls = n > 0 ? "text-up" : n < 0 ? "text-down" : "text-ink-muted";
+  return `<span class="${cls}">${n > 0 ? "+" : ""}${n.toFixed(2)}%</span>`;
+}
+
+function fundFlowAmount(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "-";
+  const abs = Math.abs(n);
+  const sign = n < 0 ? "-" : "";
+  if (abs >= 1e8) return `${sign}${(abs / 1e8).toFixed(2)}亿`;
+  if (abs >= 1e4) return `${sign}${(abs / 1e4).toFixed(0)}万`;
+  return `${sign}${abs.toFixed(0)}`;
+}
+
+function fundFlowNetClass(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) return "text-ink-muted";
+  return n > 0 ? "text-up" : "text-down";
+}
+
+function renderFundFlow(tab, data) {
+  const head = qs("#fundFlowHead");
+  const body = qs("#fundFlowBody");
+  const summary = qs("#fundFlowSummary");
+  const note = qs("#fundFlowNote");
+  if (!head || !body || !summary) return;
+
+  const ok = data && data.ok;
+  summary.textContent = ok
+    ? (data.summary || "")
+    : (data && (data.summary || data.error)) || "数据暂不可用";
+
+  if (!ok) {
+    head.innerHTML = "";
+    body.innerHTML = `<tr><td class="text-ink-faint py-4" colspan="5">暂时取不到数据，稍后再试（龙虎榜盘后才有）</td></tr>`;
+    if (note) note.textContent = "数据源：东方财富";
+    return;
+  }
+
+  const items = Array.isArray(data.items) ? data.items : [];
+
+  if (tab === "lhb") {
+    head.innerHTML = `<th class="text-left">名称 / 代码</th><th class="text-right">涨跌幅</th>`
+      + `<th class="text-right">净买额</th><th class="text-left">上榜原因</th><th class="text-right">上榜后1日</th>`;
+    body.innerHTML = items.slice(0, 30).map((x) => `
+      <tr>
+        <td><div class="font-semibold">${esc(x.name || "-")}</div><div class="text-[11px] text-ink-faint">${esc(x.code || "")}</div></td>
+        <td class="text-right">${fundFlowPct(x.pct_chg)}</td>
+        <td class="text-right ${fundFlowNetClass(x.net_buy)}">${fundFlowAmount(x.net_buy)}</td>
+        <td class="text-left text-[12px] text-ink-muted">${esc(x.list_reason || x.reason || "—")}</td>
+        <td class="text-right">${fundFlowPct(x.next_1d)}</td>
+      </tr>`).join("");
+    if (note) note.textContent = `数据源：东方财富龙虎榜（${esc(data.as_of || "-")}，盘后公布；上榜后 N 日表现可用于验证信号）`;
+    return;
+  }
+
+  if (tab === "prev") {
+    head.innerHTML = `<th class="text-left">名称 / 代码</th><th class="text-center">昨日连板</th>`
+      + `<th class="text-right">今日涨跌</th><th class="text-left">所属行业</th>`;
+    body.innerHTML = items.slice(0, 30).map((x) => `
+      <tr>
+        <td><div class="font-semibold">${esc(x.name || "-")}</div><div class="text-[11px] text-ink-faint">${esc(x.code || "")}</div></td>
+        <td class="text-center">${esc(String(x.boards ?? "-"))} 板</td>
+        <td class="text-right">${fundFlowPct(x.pct_chg)}</td>
+        <td class="text-left text-[12px] text-ink-muted">${esc(x.industry || "—")}</td>
+      </tr>`).join("");
+    if (note) note.textContent = `数据源：东方财富昨日涨停池（${esc(data.as_of || "-")}）｜晋级=今日涨幅≥9.8%，仅作近似`;
+    return;
+  }
+
+  head.innerHTML = `<th class="text-center">排名</th><th class="text-left">名称 / 代码</th>`
+    + `<th class="text-right">最新价</th><th class="text-right">涨跌幅</th>`;
+  body.innerHTML = items.slice(0, 30).map((x) => `
+    <tr>
+      <td class="text-center text-ink-muted">${esc(String(x.rank ?? "-"))}</td>
+      <td><div class="font-semibold">${esc(x.name || "-")}</div><div class="text-[11px] text-ink-faint">${esc(x.code || "")}</div></td>
+      <td class="text-right">${x.price == null ? "-" : Number(x.price).toFixed(2)}</td>
+      <td class="text-right">${fundFlowPct(x.pct_chg)}</td>
+    </tr>`).join("");
+  if (note) note.textContent = `数据源：东方财富个股人气榜（${esc(data.as_of || "-")}，5 分钟缓存）`;
+}
+
+async function loadFundFlow(tab, force) {
+  const meta = FUND_FLOW_TABS[tab];
+  if (!meta) return;
+  if (!force && fundFlowState.cache[tab]) {
+    renderFundFlow(tab, fundFlowState.cache[tab]);
+    return;
+  }
+  if (fundFlowState.loading[tab]) return;
+  fundFlowState.loading[tab] = true;
+  const summary = qs("#fundFlowSummary");
+  if (summary) summary.textContent = `正在读取${meta.label}…`;
+  try {
+    const data = await requestJSON(meta.url + (force ? "?force=true" : ""));
+    fundFlowState.cache[tab] = data || {};
+    if (fundFlowState.tab === tab) renderFundFlow(tab, data || {});
+  } catch (err) {
+    if (fundFlowState.tab === tab) renderFundFlow(tab, { ok: false, summary: String(err && err.message || err) });
+  } finally {
+    fundFlowState.loading[tab] = false;
+  }
+}
+
+function switchFundFlow(tab) {
+  if (!FUND_FLOW_TABS[tab]) return;
+  fundFlowState.tab = tab;
+  qsa(".fund-tab").forEach((btn) => {
+    const active = btn.dataset.fundTab === tab;
+    btn.classList.toggle("bg-brand-500", active);
+    btn.classList.toggle("text-white", active);
+    btn.classList.toggle("font-semibold", active);
+    btn.classList.toggle("text-ink-muted", !active);
+  });
+  loadFundFlow(tab);
+}
+
+qsa(".fund-tab").forEach((btn) => {
+  btn.addEventListener("click", () => switchFundFlow(btn.dataset.fundTab));
+});
+
+/* 首屏不阻塞：延迟 300ms 再拉龙虎榜（盘后接口较慢） */
+setTimeout(() => loadFundFlow(fundFlowState.tab), 300);

@@ -95,7 +95,10 @@ fi
 echo "==> 拉取 GitHub 当前历史（保留 PR 合并记录）"
 cd "$REPO"
 git init -q -b master
-git fetch -q "$REMOTE_URL" master
+# 浅拉取：临时仓库只需要近期提交做增量挂接，远端完整历史不受影响
+# （push 是快进式，GitHub 侧保留自己的全量历史）。全量拉取在不稳定代理下
+# 传输量大容易断（实测 curl 52 / 502）。
+git fetch -q --depth=50 "$REMOTE_URL" master
 git reset -q --hard FETCH_HEAD
 
 echo "==> 用净化树替换工作区内容"

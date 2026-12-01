@@ -28,8 +28,10 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..core.context import current_user_id
 from ..core.trading_time import market_clock, trading_status
+from ..evaluation.tools import build_eval_tool_specs
 from ..db import store as db_store
 from ..services.backtest_service import backtest_service
+from ..services.lhb_service import lhb_service
 from ..services.sell_target_service import build_sell_plan, normalize_style
 from ..services.stock_service import stock_service
 from ..services.strategy_service import StrategyService
@@ -168,10 +170,6 @@ def tool_system_clock(args: Dict[str, Any]) -> Dict[str, Any]:
     return _ok(text, info, f"系统时钟 + {info['calendar_source']}")
 
 
-def tool_market_status(args: Dict[str, Any]) -> Dict[str, Any]:
-    return tool_system_clock(args)
-
-
 def tool_market_sentiment(args: Dict[str, Any]) -> Dict[str, Any]:
     """全市场情绪：涨停/炸板/跌停家数、封板率、最高连板、阶段判定、涨停最集中的行业。"""
     date = str(args.get("date") or "").strip() or None
@@ -202,6 +200,115 @@ def tool_market_sentiment(args: Dict[str, Any]) -> Dict[str, Any]:
     if trend.get("zt_change_pct") is not None:
         lines.append(f"涨停家数比上一交易日 {trend['zt_change_pct']:+.0f}%")
     return _ok("\n".join(lines), data, "东方财富涨停池/炸板池/跌停池/强势股池")
+
+
+def tool_lhb(args: Dict[str, Any]) -> Dict[str, Any]:
+    """龙虎榜明细：净买/净卖、上榜原因、机构解读、上榜后 1/2/5/10 日表现。"""
+    date = str(args.get("date") or "").strip() or None
+    force = bool(args.get("force"))
+    data = lhb_service.get_lhb(date=date, force=force) or {}
+    if not data.get("ok"):
+        return _err(str(data.get("summary") or "龙虎榜不可用"), "lhb")
+
+    lines = [str(data.get("summary") or "")]
+    for x in (data.get("top_buy") or [])[:5]:
+        next_txt = ""
+        if x.get("next_1d") is not None:
+            next_txt = f"｜上榜后1日 {x['next_1d']:+.2f}%"
+        lines.append(
+            f"- {x['name']}（{x['code']}）净买 {_amount(x.get('net_buy'))}"
+            f"｜{x.get('pct_chg') or 0:+.2f}%｜{x.get('list_reason') or x.get('reason') or '—'}{next_txt}"
+        )
+    lines.append("提示：龙虎榜为盘后数据；「上榜后 N 日」可直接验证上榜信号是否有效。")
+    return _ok("\n".join(lines), data, "东方财富龙虎榜")
+
+
+def tool_hot_rank(args: Dict[str, Any]) -> Dict[str, Any]:
+    """东方财富个股人气榜：散户关注度排名与迁移。"""
+    force = bool(args.get("force"))
+    data = lhb_service.get_hot_rank(force=force) or {}
+    if not data.get("ok"):
+        return _err(str(data.get("summary") or "人气榜不可用"), "hot_rank")
+
+    lines = [str(data.get("summary") or "")]
+    for x in (data.get("items") or [])[:10]:
+        lines.append(f"- {x['rank']}. {x['name']}（{x['code']}）{(x.get('pct_chg') or 0):+.2f}%")
+    return _ok("\n".join(lines), data, "东方财富个股人气榜")
+
+
+def tool_prev_limit_up(args: Dict[str, Any]) -> Dict[str, Any]:
+    """昨日涨停股今日表现：晋级/断板、连板分布、所属行业。"""
+    date = str(args.get("date") or "").strip() or None
+    force = bool(args.get("force"))
+    data = lhb_service.get_prev_limit_up(date=date, force=force) or {}
+    if not data.get("ok"):
+        return _err(str(data.get("summary") or "昨日涨停池不可用"), "prev_limit_up")
+
+    lines = [str(data.get("summary") or "")]
+    # 晋级的高连板优先展示，帮模型判断接力是否延续
+    items = sorted(
+        data.get("items") or [],
+        key=lambda x: ((x.get("pct_chg") or 0), int(x.get("boards") or 0)),
+        reverse=True,
+    )
+    for x in items[:10]:
+        lines.append(
+            f"- {x['name']}（{x['code']}）{x.get('boards')}板｜今日 {(x.get('pct_chg') or 0):+.2f}%"
+            f"｜{x.get('industry') or '—'}"
+        )
+    return _ok("\n".join(lines), data, "东方财富昨日涨停池")
+
+
+def tool_stock_capital(args: Dict[str, Any]) -> Dict[str, Any]:
+    """个股资金三件套：主力资金流 + 龙虎榜历史/席位 + 东财人气排名趋势。"""
+    code = str(args.get("code") or "").strip()
+    if not code:
+        return _err("缺少参数 code")
+    limit = args.get("detail_limit")
+    try:
+        detail_limit = int(limit) if limit is not None else 1
+    except (TypeError, ValueError):
+        detail_limit = 1
+    data = lhb_service.get_stock_capital(code, detail_limit=detail_limit) or {}
+    if not data.get("ok"):
+        return _err(str(data.get("summary") or "该股资金数据不可用"), "stock_capital")
+
+    lines = [str(data.get("summary") or "")]
+    money = data.get("money_flow") or {}
+    if money.get("ok"):
+        pool = "、".join(
+            f"{r.get('date')} {_amount(r.get('main_net_in'))}"
+            for r in (money.get("recent") or [])[:5] if r.get("date")
+        )
+        streak = int(money.get("neg_streak_days") or 0)
+        streak_txt = f"｜已连续 {streak} 日净流出" if streak >= 2 else ""
+        lines.append(f"主力资金（近5日）：{pool}{streak_txt}")
+    elif money.get("reason"):
+        lines.append(f"主力资金：{money['reason']}")
+
+    lhb = data.get("lhb") or {}
+    if lhb.get("ok") and lhb.get("details"):
+        for entry in lhb["details"]:
+            lines.append(f"龙虎榜 {entry.get('date')}（{entry.get('reason') or '—'}）")
+            buys = sorted(entry.get("buy_seats") or [], key=lambda x: (x.get("net") or 0), reverse=True)[:3]
+            sells = sorted(entry.get("sell_seats") or [], key=lambda x: (x.get("net") or 0))[:3]
+            if buys:
+                lines.append("  买入席位：" + "、".join(f"{s['name']}（净 {_amount(s.get('net'))}）" for s in buys))
+            if sells:
+                lines.append("  卖出席位：" + "、".join(f"{s['name']}（净 {_amount(s.get('net'))}）" for s in sells))
+    elif lhb.get("reason"):
+        lines.append(f"龙虎榜：{lhb['reason']}")
+
+    hot = data.get("hot") or {}
+    if hot.get("ok"):
+        pts = hot.get("points") or []
+        if pts:
+            lines.append(f"人气排名：{pts[0].get('date')} 第 {pts[0].get('rank')} 名 → "
+                         f"{pts[-1].get('date')} 第 {pts[-1].get('rank')} 名")
+    elif hot.get("reason"):
+        lines.append(f"人气：{hot['reason']}")
+
+    return _ok("\n".join(lines), data, "东方财富资金流 / 龙虎榜 / 人气榜")
 
 
 def tool_spot(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1617,18 +1724,6 @@ def tool_industry_valuation(args: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
-def tool_trade_history(args: Dict[str, Any]) -> Dict[str, Any]:
-    code = str(args.get("code") or "").strip()
-    count = int(_f(args.get("count")) or 10)
-    if not code:
-        return _err("缺少参数 code")
-    rows = stock_service.get_trade_history(code, count=count)
-    if not rows:
-        return _ok(f"{code} 无历史成交明细（数据源可能不提供）。", [], "xueqiu")
-    text = f"{code} 最近 {len(rows)} 笔成交：" + "｜".join(
-        f"{r.get('date') or r.get('time')} {_num(r.get('price'))}×{r.get('volume') or r.get('shares')}" for r in rows[:10])
-    return _ok(text, rows, "xueqiu")
-
 
 # ---------------------------------------------------------------------------
 # 分析类
@@ -1912,20 +2007,6 @@ def tool_evaluate_factor(args: Dict[str, Any]) -> Dict[str, Any]:
     return _ok(text, {"code": code, "factor": factor_name, **sig}, "表达式判定 + 最新日线")
 
 
-def tool_trend_strategy(args: Dict[str, Any]) -> Dict[str, Any]:
-    horizon = str(args.get("horizon") or "long")
-    cfg = stock_service.get_trade_strategy_config(horizon) or {}
-    entry = cfg.get("entry") or {}
-    text = (
-        f"{cfg.get('name') or horizon}：K线周期 {cfg.get('kline_frequency')}，"
-        f"允许阶段 {entry.get('allowed_stages')}，"
-        f"止损 {((cfg.get('stop_loss') or {}).get('pct'))}%，"
-        f"止盈 {((cfg.get('take_profit') or {}).get('pct'))}%，"
-        f"初始仓位 {((cfg.get('position') or {}).get('initial_pct'))}%"
-    )
-    return _ok(text, cfg, "config/trade_strategy_{}.json".format(horizon))
-
-
 def tool_settings(args: Dict[str, Any]) -> Dict[str, Any]:
     st = stock_service.get_user_settings() or {}
     safe = {k: v for k, v in st.items() if k not in ("dingtalk_webhook_url", "dingtalk_secret", "xueqiu_cookie")}
@@ -2103,25 +2184,29 @@ def tool_suggest_pool_classification(args: Dict[str, Any]) -> Dict[str, Any]:
 TOOL_SPECS: List[ToolSpec] = [
     # 行情
     ToolSpec("get_system_clock", "行情", "系统时钟 + A股交易日历：当前时间、星期、是否交易日、休市状态（周末/法定节假日及名称）、下一交易日、交易时段。回答任何『今天/现在/明天能不能交易』或涉及时间的问题前必调", {}, "read", tool_system_clock),
-    ToolSpec("get_market_status", "行情", "判断当前是否交易时段（周末/节假日/盘前/盘中/午休/盘后），内部同 get_system_clock", {}, "read", tool_market_status),
     ToolSpec("get_market_sentiment", "情绪", "全市场情绪仪表盘：涨停/炸板/跌停家数、封板率、最高连板、二板以上家数、涨停最集中的行业，并给出阶段判定（冰点/修复/主升/亢奋/退潮/崩塌）。判断『现在能不能追、要不要撤』以及任何涉及题材接力、市场热度的问题前必调", {"date": "可选，YYYY-MM-DD；不传取最新交易日", "force": "可选，true 强制刷新缓存"}, "read", tool_market_sentiment),
+    ToolSpec("get_lhb", "情绪", "龙虎榜明细：上榜个股的净买/净卖额、上榜原因、机构解读，以及**上榜后 1/2/5/10 日涨跌**。回答『谁在买/游资还是机构/上榜后表现如何』时必调；盘后才有数据，非交易日自动回退", {"date": "可选，YYYY-MM-DD；不传取最近有数据的交易日", "force": "可选，true 跳过缓存"}, "read", tool_lhb),
+    ToolSpec("get_hot_rank", "情绪", "东方财富个股人气榜 Top100：散户关注度排名与涨跌幅，用于判断资金注意力迁移。仅有排名与行情，不含买卖席位", {"force": "可选，true 跳过 5 分钟缓存"}, "read", tool_hot_rank),
+    ToolSpec("get_prev_limit_up", "情绪", "昨日涨停股今日表现：晋级/断板家数、晋级率、昨日连板分布与所属行业。判断『接力是否延续/退潮是否开始』时比只看今日涨停家数更早一步", {"date": "可选，YYYY-MM-DD；不传取最近有数据的交易日", "force": "可选，true 跳过缓存"}, "read", tool_prev_limit_up),
+    ToolSpec("get_stock_capital", "情绪", "个股资金三件套：①近5日主力净流入（东财）②龙虎榜历史上榜次数与最近一次买卖席位（营业部/机构、净额）③东财人气排名趋势。回答『这只票资金在干什么/谁在买/是不是游资炒作』时必调，一次拿全，不要拆成多次调用", {"code": "股票代码，如 000530 或 002230.SZ", "detail_limit": "可选，回溯几次上榜的席位明细，1-5，默认 1"}, "read", tool_stock_capital),
     ToolSpec("get_spot", "行情", "取单只股票的实时/最新报价：价格、涨跌幅、开高低、成交量额", {"code": "股票代码，如 600519 或 002230.SZ"}, "read", tool_spot),
     ToolSpec("get_kline", "行情", "取日 K 线并计算均线、MACD、RSI、量能倍数、区间位置。判断趋势与形态必用", {"code": "股票代码", "days": "取最近多少个交易日，默认 120，范围 20-280"}, "read", tool_kline),
     ToolSpec("get_minute", "行情", "取当日分时，用于判断量能与价格是否集中在尾盘（识别集合竞价造成的假放量）", {"code": "股票代码"}, "read", tool_minute),
     ToolSpec("get_indices", "行情", "取上证/深证/创业板等大盘指数涨跌", {}, "read", tool_indices),
+    # 评测工具由 app.evaluation 包提供，Agent 只消费注册表，不拥有评测规则。
+    *build_eval_tool_specs(),
     # 持仓
     ToolSpec("list_favorites", "持仓", "取自选股与持仓：代码、名称、持股数、成本、现价、浮盈亏、所属池", {"with_quotes": "是否附实时行情，默认 true；只想看列表时传 false 更快"}, "read", tool_favorites),
     ToolSpec("get_position_summary", "持仓", "组合视角汇总：总市值、浮动盈亏、个股权重、行业暴露、最大单一标的、接近止损的标的。做风险判断必用", {}, "read", tool_position_summary),
     ToolSpec("get_sell_target", "持仓", "多因子卖出方案：① 三套情景目标价（保守/基线/激进，各自带目标阶梯、减仓比例、触发条件）② 当前该用的退出策略（接力跟随/退潮防御/逻辑止损/低位均值回归/逢高减/按阶梯，含硬止损、结构止损、移动止盈三条线）③ 因子明细（估值 PE/PB 分位+申万行业比较、财报 ROE/增速、行业与个股周期、题材情绪）④ 市场情绪与个股情绪定位（连板/炸板/板块联动）⑤ **低位价值视图（近一年有没有炒作过、现在是不是低位、深跌是否构成均值回归机会、安全边际）**；股息池另附**自动算出的当前/买入时股息率**（近 12 个月已实施派息÷价格，数据缺失就明说）。**给任何卖出价位或止盈止损建议前必调本工具**，禁止自己拍价位。工具基准价由代码算；确有新财报/基本面证据时可用 adjustments 有据调价（见 9.4），不允许口头改数字", {"code": "股票代码；不传则对全部持仓批量计算", "style": "仅供假设推演的内部风格覆盖：long | mid_long | swing；默认按持仓所属池自动映射，不要向用户提这些词", "adjustments": "可选对象：valuation_bias(-0.10~0.10 估值修正)、theme_bias(-0.08~0.08 题材修正)、stop_tighten(0~0.30 只收紧止损)，必须同时给 reason 与 basis（各≥8字）；越界自动拒绝并留痕"}, "read", tool_sell_target),
     ToolSpec("get_value_position", "分析", "低位价值视图：判断这只票/这个板块**近一年有没有炒作过、有没有大涨过**、现在处在什么位置、是不是「深跌必有反弹」的均值回归机会。给出：炒作史（单日最大涨幅/大涨次数/距最后一次大涨多少天/炒作程度）、相对位置（250日分位/距高点回撤）、深跌与基本面是否被证伪、戴维斯双击条件是否具备、所属板块是否被炒过、大盘位置、环境是否配合、安全边际评估（好股太贵不能碰）。**分析卖出该不该卖、该不该在低位割肉、或判断一只票是不是「久未大涨迟早有一波」时必调**", {"code": "股票代码；不传则对全部持仓批量计算", "window": "可选，观察窗口交易日数，默认 250（约一年），范围 120-250"}, "read", tool_value_position),
     ToolSpec("get_account_status", "持仓", "账户资金全景：持仓市值、可用现金、账户总资产、真实仓位（市值÷总资产）、弹药状态（充足/偏紧/满仓）以及当前是否允许推买入提醒。用户问『我还有多少钱/仓位多少/还有没有弹药/满仓了吗/能不能加仓』时必调", {}, "read", tool_account_status),
-    ToolSpec("get_sentiment_policy", "市场", "市场情绪→仓位与现金纪律：把情绪阶段（崩塌/退潮/冰点/修复/主升/亢奋）+情绪温度+大盘250日位置翻译成①目标总仓位区间与目标现金比例②当前该做什么（留现金攒子弹/分批建仓/持有不加/减仓兑现/保命撤退）③建仓节奏与分批笔数④是否允许开仓、是否允许追高⑤不博傻清单（不接最后一棒、不买无基本面支撑的纯题材、不追高、不因感觉下单）⑥实际仓位与目标仓位的差距。**给任何买入或加仓建议前必调本工具**；情绪低迷时不要只喊跌，要讲清楚该留多少现金、什么时候分批建", {}, "read", tool_sentiment_policy),
+    ToolSpec("get_sentiment_policy", "市场", "市场情绪→仓位与现金纪律（**本工具内部已调 get_market_sentiment，不要再单独调它**）：把情绪阶段（崩塌/退潮/冰点/修复/主升/亢奋）+情绪温度+大盘250日位置翻译成①目标总仓位区间与目标现金比例②当前该做什么（留现金攒子弹/分批建仓/持有不加/减仓兑现/保命撤退）③建仓节奏与分批笔数④是否允许开仓、是否允许追高⑤不博傻清单（不接最后一棒、不买无基本面支撑的纯题材、不追高、不因感觉下单）⑥实际仓位与目标仓位的差距。**给任何买入或加仓建议前必调本工具**；情绪低迷时不要只喊跌，要讲清楚该留多少现金、什么时候分批建", {}, "read", tool_sentiment_policy),
     ToolSpec("get_sentiment_history", "市场", "市场情绪历史曲线与周期位置：把每日情绪快照加工成①当前温度在历史样本中的分位（今天49%是从冰点起来还是从亢奋掉下来）②当前阶段已持续几个交易日（持续3天的亢奋≠持续3周的退潮）③涨停家数是否较峰值腰斩（退潮最硬的证据）④近期阶段转折点（判断退潮中的反弹还是真反转）⑤周期位置结论（该建仓/该持有/该兑现）。**判断『现在情绪处在什么位置、该不该动手、这个退潮持续多久了』时必调**", {}, "read", tool_sentiment_history),
     ToolSpec("get_industry_valuation", "分析", "行业估值中枢：把这只票的 PE/PB 放回**它自己行业**里比较——①本行业成分股 PE/PB 中位数与截尾均值②本股相对行业中位的溢价/折价③PE/PB 在本行业成分股里的分位（0%=本行业最便宜）④申万官方行业指数口径交叉校验。**用户明确要求：算 PE/PB 必须看行业均位，不能跨行业比较（每个行业商业模式都不一样）**。判断『这只票贵不贵、是低估还是高估』时必调，不要自己拿固定 PE/PB 阈值横跨所有行业", {"code": "股票代码"}, "read", tool_industry_valuation),
     ToolSpec("get_dividend_yield", "分析", "个股股息率：用近 12 个月已实施派息算当前股息率、买入时股息率与两者比值（≤0.6 对应股息池清仓档）。**用户问『股息率多少/分红有没有缩水/股息池该不该换』时必调本工具，禁止自己拍股息率**。成本与建仓日会从持仓和流水自动补；数据缺失会明说未判定，不静默当 0。12h 缓存（内存+SQLite），分红更新很慢", {"code": "股票代码，如 601318.SH", "price": "可选，现价；不传取最新日线收盘", "cost": "可选，持仓成本；不传从持仓取", "entry_date": "可选，建仓日 YYYY-MM-DD；不传从流水 FIFO 反推", "force": "可选，true 强制跳过缓存重拉"}, "read", tool_dividend_yield),
     ToolSpec("get_financial_report", "分析", "财报原始数据：①关键指标快照（ROE/营收与净利增速/毛利率/净利率/负债率/经营现金流/EPS，最近 6 期）②按需给利润表/资产负债表/现金流量表（最近 4 期，新浪口径）。**用户问财报、营收利润、现金流、毛利率变化时必调，禁止自己编财务数字**。输出附带季节性警告：Q1/Q3 是累计值，要跟去年同期比", {"code": "股票代码，如 601318.SH", "statements": "可选：income/balance/cash_flow，可传数组；不传给三张表", "periods": "可选，每表最近几期，默认 4", "force": "可选，true 跳过 3 天缓存重拉"}, "read", tool_financial_report),
     ToolSpec("update_account_cash", "持仓", "把用户在本轮对话中明确说出的账户可用资金/本金写入设置（如『我现金还剩 3 万』『现在满仓了没现金』）。**只有用户本轮明确给出金额时才能调用**，禁止自己推断或补零；available_cash=0 表示真的没现金（满仓）", {"available_cash": "账户可用资金（元）；0 = 已满仓无现金", "total_capital": "可选，投入本金（元）"}, "write", tool_update_account_cash),
-    ToolSpec("get_trade_history", "持仓", "取个股最近成交明细", {"code": "股票代码", "count": "条数，默认 10"}, "read", tool_trade_history),
     ToolSpec("record_trade", "记账",
              "用户口述成交时记一笔并同步持仓与现金（『今天卖了巨人网络 500 股，27.35』『加仓平安 300 股』『清掉华域』）。"
              "**只记已经成交的事实，不记计划与意愿**。买入必须 100 股整数倍；卖出超过记录持股会被拒绝；"
@@ -2186,7 +2271,7 @@ TOOL_SPECS: List[ToolSpec] = [
              "write", tool_sync_trades),
     # 分析
     ToolSpec("get_chip_distribution", "分析", "取筹码分布：平均成本、获利盘/套牢盘比例、集中度、90% 成本区间。判断上方抛压用", {"code": "股票代码"}, "read", tool_chip),
-    ToolSpec("get_money_flow", "分析", "取主力资金流向，含连续净流出天数", {"code": "股票代码"}, "read", tool_money_flow),
+    ToolSpec("get_money_flow", "分析", "轻量资金快查：一只票的主力净流入/净流出与连续净流出天数（单次请求，快）。**需要龙虎榜席位或人气排名时改用 get_stock_capital**，不要两个都调——后者已包含资金流", {"code": "股票代码"}, "read", tool_money_flow),
     ToolSpec("get_company_info", "分析", "取公司概况与所属行业（用于判断板块联动与行业暴露）", {"code": "股票代码"}, "read", tool_company),
     ToolSpec("run_backtest", "分析", "用表达式策略对个股做历史回测，返回收益/年化/回撤/夏普/胜率/基准对比。评估策略有效性必用", {
         "code": "股票代码",
@@ -2202,7 +2287,6 @@ TOOL_SPECS: List[ToolSpec] = [
     ToolSpec("list_strategies", "策略", "列出所有已保存的表达式因子（回测策略）：名称、说明、入场/出场表达式、基准、回测参数与最近一次回测指标。agent 想『用某个因子』前先调它取名称", {}, "read", tool_strategies),
     ToolSpec("run_factor_backtest", "策略", "用已保存的表达式因子（回测策略）对个股做历史回测，返回收益/年化/回撤/夏普/胜率/基准对比。用户说『用我保存的某某因子回测一下 600519』『拿金叉因子在平安上跑一遍』时必调，不要再让用户口头复述表达式", {"factor_name": "已保存因子名称（先 list_strategies 取名称）", "code": "股票代码", "start_date": "可选，开始日期 YYYY-MM-DD", "end_date": "可选，结束日期 YYYY-MM-DD"}, "read", tool_run_factor_backtest),
     ToolSpec("evaluate_factor", "策略", "用已保存因子的入场/出场表达式，判定某只股票最新一根日线是否触发买入/卖出信号。用户问『我那个某某因子现在对 600519 发出信号了吗』时必调", {"factor_name": "已保存因子名称", "code": "股票代码"}, "read", tool_evaluate_factor),
-    ToolSpec("get_trend_strategy", "策略", "读取内部监控/卖出参数档（short=波段 / mid_long / long）：允许阶段、止损止盈、仓位。这是四池映射后的底层参数，回答用户时请换算成池口径，不要直接抛 short/long 这些词", {"horizon": "short | mid_long | long，默认 long"}, "read", tool_trend_strategy),
     # 系统
     ToolSpec("get_settings", "系统", "读取用户设置：总资金、监控策略、开关、主数据源（不含密钥）", {}, "read", tool_settings),
     # 四池

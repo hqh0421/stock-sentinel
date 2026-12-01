@@ -186,6 +186,26 @@
           </div>
         </div>
 
+        <!-- 资金动向：龙虎榜 / 昨日涨停 / 人气榜（东财，盘后与实时混合） -->
+        <div class="bg-white border border-line rounded-2xl shadow-card">
+          <div class="px-5 py-4 border-b border-line flex items-center justify-between flex-wrap gap-2">
+            <h2 class="font-bold text-[16px]">资金动向</h2>
+            <div class="flex gap-1 rounded-lg border border-line p-1 text-[12px]">
+              <button data-fund-tab="lhb" class="fund-tab px-3 py-1 rounded-md bg-brand-500 text-white font-semibold">龙虎榜</button>
+              <button data-fund-tab="prev" class="fund-tab px-3 py-1 rounded-md text-ink-muted hover:bg-brand-50">昨日涨停</button>
+              <button data-fund-tab="hot" class="fund-tab px-3 py-1 rounded-md text-ink-muted hover:bg-brand-50">人气榜</button>
+            </div>
+          </div>
+          <div class="px-5 py-3 text-[12px] text-ink-muted leading-relaxed" id="fundFlowSummary">正在读取资金动向…</div>
+          <div class="overflow-x-auto">
+            <table class="thin w-full text-[13px] min-w-[720px]">
+              <thead class="text-ink-faint"><tr id="fundFlowHead"></tr></thead>
+              <tbody id="fundFlowBody"></tbody>
+            </table>
+          </div>
+          <div class="px-5 py-3 text-[11px] text-ink-faint" id="fundFlowNote">数据源：东方财富（龙虎榜盘后公布，非交易日自动回退到最近有数据的交易日）</div>
+        </div>
+
         <!-- 持仓概述（持仓成本锁定不可调整） -->
         <div class="bg-white border border-line rounded-2xl shadow-card">
           <div class="px-5 py-4 border-b border-line flex items-center justify-between">
@@ -1042,6 +1062,10 @@
     </div>
     <div class="bg-brand-50 rounded-xl p-3" id="dKline"></div>
     <div class="grid grid-cols-3 gap-3 text-[13px]" id="dMetrics"></div>
+    <div>
+      <div class="font-bold text-[14px] mb-2">资金动向</div>
+      <div id="dCapital" class="text-[12px] text-ink-muted leading-relaxed">加载中…</div>
+    </div>
     <div>
       <div class="font-bold text-[14px] mb-2">持仓信息</div>
       <div class="rounded-xl border border-line p-3 space-y-2">

@@ -31,6 +31,8 @@ services:
       - ../frontend:/app/frontend
       # tests 挂进来才能在容器里跑回归测试（宿主机 venv 缺 pandas 等运行依赖）
       - ../tests:/app/tests
+      # 环境变量覆盖测试需要读模板；仓库根目录文件默认不在镜像里
+      - ../.env.example:/app/.env.example:ro
     # 登录口令/会话密钥从仓库根目录 .env 注入（与服务器同一套口令）
     env_file:
       - ../.env

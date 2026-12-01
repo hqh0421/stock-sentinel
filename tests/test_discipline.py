@@ -1,7 +1,6 @@
 """纪律闭环：工具可达、必调前置、trigger 真正落地。"""
 
 import datetime
-import re
 import unittest
 from pathlib import Path
 
@@ -11,8 +10,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _registered_tool_names():
-    text = (ROOT / "app" / "agent" / "tools.py").read_text(encoding="utf-8")
-    return set(re.findall(r'ToolSpec\(\s*"([a-z_]+)"', text))
+    from app.agent import TOOL_MAP
+    return set(TOOL_MAP)
 
 
 class TestScenarioTools(unittest.TestCase):

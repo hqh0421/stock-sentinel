@@ -14,6 +14,7 @@ from .routers.company_router import router as company_router
 from .routers.stock_router import router as stock_router
 from .routers.agent_router import router as agent_router
 from .routers.admin_router import router as admin_router
+from .evaluation.router import router as evaluation_router
 from .core.auth import SESSION_COOKIE, ensure_initialized, is_admin, verify_session_token
 from .core.context import current_user_id, reset_current_user_id, set_current_user_id
 from .core.errors import register_exception_handlers
@@ -63,6 +64,7 @@ app.include_router(stock_router)
 app.include_router(company_router)
 app.include_router(auth_router)
 app.include_router(agent_router)
+app.include_router(evaluation_router)
 app.include_router(admin_router)
 app.middleware("http")(request_context_middleware)
 

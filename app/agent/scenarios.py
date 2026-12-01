@@ -16,6 +16,8 @@ get_industry_valuation」——运行时会直接拒绝模型调用，纪律形�
 
 from __future__ import annotations
 
+from ..evaluation.scenario import EVAL_SCENARIO
+
 SCENARIOS = {
     "copilot": {
         "id": "copilot",
@@ -25,18 +27,20 @@ SCENARIOS = {
         "max_steps": 12,
         "timeout": 240,
         "tools": [
-            "get_system_clock", "get_market_status", "get_market_sentiment", "get_account_status", "get_position_summary",
+            "get_system_clock", "get_market_sentiment", "get_account_status", "get_position_summary",
             "list_favorites", "get_sell_target", "get_spot", "get_kline", "get_minute", "get_indices",
-            "get_money_flow", "get_chip_distribution", "get_company_info",
-            "get_trade_history", "run_backtest", "list_strategies",
-            "update_account_cash", "get_trend_strategy", "get_settings", "run_monitor",
+            "get_chip_distribution", "get_company_info",
+            "run_backtest", "list_strategies",
+            "update_account_cash", "get_settings",
             "record_trade", "list_trades", "sync_position",
             "get_trade_stats", "get_trade_diagnosis", "sync_trade_ledger",
             "get_time_stop_report", "waive_time_stop",
             "get_sentiment_policy", "get_sentiment_history", "get_industry_valuation",
-            "get_value_position", "run_factor_backtest", "evaluate_factor", "get_alert_rules",
+            "get_value_position", "run_factor_backtest", "evaluate_factor",
             "get_allocation_advice", "suggest_pool_classification", "get_dividend_yield",
             "get_financial_report",
+            "get_lhb", "get_hot_rank", "get_prev_limit_up",
+            "get_stock_capital",
         ],
     },
     "sell": {
@@ -47,9 +51,9 @@ SCENARIOS = {
         "max_steps": 12,
         "timeout": 300,
         "tools": [
-            "get_system_clock", "get_market_status", "get_market_sentiment",
+            "get_system_clock", "get_market_sentiment",
             "get_sell_target", "list_favorites",
-            "get_account_status", "get_position_summary", "get_kline", "get_money_flow",
+            "get_account_status", "get_position_summary", "get_kline",
             "get_chip_distribution", "get_company_info", "get_spot", "get_settings",
             "update_account_cash", "record_trade", "list_trades", "sync_position",
             "get_trade_stats", "get_trade_diagnosis",
@@ -58,6 +62,7 @@ SCENARIOS = {
             "get_value_position",
             "get_allocation_advice", "suggest_pool_classification", "get_dividend_yield",
             "get_financial_report",
+            "get_stock_capital",
         ],
     },
     "review": {
@@ -68,7 +73,7 @@ SCENARIOS = {
         "max_steps": 6,
         "timeout": 90,
         "tools": [
-            "get_system_clock", "get_market_status", "get_kline", "get_minute",
+            "get_system_clock", "get_kline", "get_minute",
             "get_indices", "get_money_flow", "get_company_info", "get_spot",
             "get_sentiment_policy",
         ],
@@ -81,12 +86,15 @@ SCENARIOS = {
         "max_steps": 9,
         "timeout": 180,
         "tools": [
-            "get_system_clock", "get_market_status", "get_market_sentiment", "get_account_status", "get_position_summary",
+            "get_system_clock", "get_market_sentiment", "get_account_status", "get_position_summary",
             "get_indices", "get_kline", "get_spot", "get_company_info", "get_sell_target",
             "get_sentiment_policy", "get_sentiment_history", "get_industry_valuation",
             "list_trades", "get_trade_stats", "get_trade_diagnosis", "sync_trade_ledger",
             "get_time_stop_report",
             "get_allocation_advice", "suggest_pool_classification",
+            "get_lhb", "get_hot_rank", "get_prev_limit_up",
+            "get_stock_capital",
+            "get_alert_rules",
         ],
     },
     "doctor": {
@@ -116,8 +124,10 @@ SCENARIOS = {
             "get_time_stop_report", "waive_time_stop",
             "get_allocation_advice", "suggest_pool_classification", "get_dividend_yield",
             "get_financial_report",
+            "run_monitor",
         ],
     },
+    "eval": EVAL_SCENARIO,
 }
 
 

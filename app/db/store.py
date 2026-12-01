@@ -589,6 +589,130 @@ def purge_agent_messages(user_id: int, keep: int = 2000) -> int:
         return int(cur.rowcount or 0)
 
 
+# ---------------------------------------------------------------- Agent 评测
+
+def _dump_eval_json(value: Any) -> str:
+    return json.dumps(value or {}, ensure_ascii=False, separators=(",", ":"))
+
+
+def _load_eval_json(value: Any, default: Any) -> Any:
+    try:
+        return json.loads(value or "{}")
+    except (TypeError, ValueError):
+        return default
+
+
+def add_agent_eval_case(
+    user_id: int,
+    as_of: str,
+    question: str,
+    answer: Dict[str, Any],
+    answer_hash: str,
+    input_hash: str,
+    events: Optional[List[Dict[str, Any]]] = None,
+    context: Optional[Dict[str, Any]] = None,
+    scenario: str = "eval",
+    model: str = "",
+    prompt_version: str = "",
+    code_commit: str = "",
+    valid_until: str = "",
+    created_at: str = "",
+) -> int:
+    with transaction() as conn:
+        cur = conn.execute(
+            "INSERT INTO agent_eval_cases(user_id, as_of, scenario, question, context, answer, events, "
+            "answer_hash, input_hash, model, prompt_version, code_commit, valid_until, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                int(user_id), str(as_of), str(scenario or "eval"), str(question or ""),
+                _dump_eval_json(context), _dump_eval_json(answer),
+                json.dumps(events or [], ensure_ascii=False, separators=(",", ":")),
+                str(answer_hash), str(input_hash), str(model or ""), str(prompt_version or ""),
+                str(code_commit or ""), str(valid_until or ""), str(created_at or ""),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def get_agent_eval_case(user_id: int, case_id: int) -> Optional[Dict[str, Any]]:
+    with connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM agent_eval_cases WHERE user_id=? AND id=?",
+            (int(user_id), int(case_id)),
+        ).fetchone()
+    if row is None:
+        return None
+    item = _row_to_dict(row)
+    item["context"] = _load_eval_json(item.get("context"), {})
+    item["answer"] = _load_eval_json(item.get("answer"), {})
+    try:
+        item["events"] = json.loads(item.get("events") or "[]")
+    except (TypeError, ValueError):
+        item["events"] = []
+    return item
+
+
+def list_agent_eval_cases(user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+    with connection() as conn:
+        rows = conn.execute(
+            "SELECT id, as_of, scenario, question, answer_hash, input_hash, model, "
+            "prompt_version, code_commit, valid_until, created_at "
+            "FROM agent_eval_cases WHERE user_id=? ORDER BY id DESC LIMIT ?",
+            (int(user_id), max(1, min(int(limit), 500))),
+        ).fetchall()
+    return [_row_to_dict(row) for row in rows]
+
+
+def upsert_agent_eval_outcome(
+    case_id: int,
+    source: str,
+    realized_pnl: Optional[float],
+    future_return: Optional[float],
+    benchmark_return: Optional[float],
+    hit: Optional[bool],
+    executable: bool,
+    rule_compliant: bool,
+    score: Optional[float],
+    detail: Optional[Dict[str, Any]] = None,
+    evaluator_version: str = "v1",
+    created_at: str = "",
+) -> None:
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO agent_eval_outcomes(case_id, source, realized_pnl, future_return, "
+            "benchmark_return, hit, executable, rule_compliant, score, detail, "
+            "evaluator_version, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(case_id) DO UPDATE SET source=excluded.source, "
+            "realized_pnl=excluded.realized_pnl, future_return=excluded.future_return, "
+            "benchmark_return=excluded.benchmark_return, hit=excluded.hit, "
+            "executable=excluded.executable, rule_compliant=excluded.rule_compliant, "
+            "score=excluded.score, detail=excluded.detail, "
+            "evaluator_version=excluded.evaluator_version, created_at=excluded.created_at",
+            (
+                int(case_id), str(source or "ledger"), realized_pnl, future_return,
+                benchmark_return, None if hit is None else int(bool(hit)),
+                int(bool(executable)), int(bool(rule_compliant)), score,
+                _dump_eval_json(detail), str(evaluator_version or "v1"), str(created_at or ""),
+            ),
+        )
+
+
+def list_agent_eval_outcomes(user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+    with connection() as conn:
+        rows = conn.execute(
+            "SELECT o.*, c.as_of, c.question, c.answer_hash FROM agent_eval_outcomes o "
+            "JOIN agent_eval_cases c ON c.id=o.case_id "
+            "WHERE c.user_id=? ORDER BY o.case_id DESC LIMIT ?",
+            (int(user_id), max(1, min(int(limit), 500))),
+        ).fetchall()
+    out = []
+    for row in rows:
+        item = _row_to_dict(row)
+        item["detail"] = _load_eval_json(item.get("detail"), {})
+        out.append(item)
+    return out
+
+
 # ---------------------------------------------------------------- 审计日志
 
 def add_audit_log(

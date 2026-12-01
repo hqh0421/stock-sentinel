@@ -296,9 +296,19 @@ class AgentRuntime:
 
         # ---- 组装消息 ----
         system_prompt = build_system_prompt(scenario, describe_tools(tool_names))
-        user_parts = [f"当前系统时间：{time.strftime('%Y-%m-%d %H:%M:%S')}，交易状态：{trading_status()}。"]
-        if context:
-            ctx_text = context.get("prompt") if isinstance(context, dict) else None
+        ctx = context if isinstance(context, dict) else {}
+        as_of = str(ctx.get("as_of") or "").strip()
+        if as_of:
+            user_parts = [f"评测基准时间：{as_of}。不得引用该时间之后的信息，也不得读取真实当前时间。"]
+            if scenario == "eval":
+                user_parts.append(
+                    "评测硬规则：只能调用 get_eval_clock 与 get_eval_kline，且每次都要传 as_of="
+                    f"{as_of}；不得调用账本、成交、交易诊断、实时行情或任何写工具。"
+                )
+        else:
+            user_parts = [f"当前系统时间：{time.strftime('%Y-%m-%d %H:%M:%S')}，交易状态：{trading_status()}。"]
+        if ctx:
+            ctx_text = ctx.get("prompt")
             if ctx_text:
                 user_parts.append(str(ctx_text))
         user_parts.append(question)
