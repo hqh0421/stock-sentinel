@@ -48,7 +48,7 @@ class FakeSvc:
                         item[k] = v
 
     # --- 闸门依赖 ---
-    def get_favorites_list(self, include_quotes=False):
+    def get_favorites_list(self, include_quotes=False, include_data_only=False):
         return [dict(f) for f in self._favorite_cache]
 
     def get_user_settings(self):

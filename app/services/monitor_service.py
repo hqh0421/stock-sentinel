@@ -212,7 +212,11 @@ class MonitorService:
                     strategy["time_stop_signal"] = ""
             return strategy
 
-        items = list(self.host._favorite_cache)
+        # ETF/场内基金只记账、不进监控分析（也不为它拉 K 线、跑策略/时间止损）。
+        # 持仓记录仍留在 _favorite_cache，账户快照要靠它把 ETF 市值算进总仓。
+        from .market_gateway import is_data_only
+        items = [it for it in self.host._favorite_cache
+                 if not is_data_only(str(it.get("secID") or ""))]
         if not items:
             self.host._monitor_cache = []
             self.host._monitor_cache_last_update = time.time()

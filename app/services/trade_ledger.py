@@ -222,8 +222,11 @@ class TradeLedger:
 
         svc = self._svc()
         try:
-            items = svc.get_favorites_list(include_quotes=True) or []
-            total = float((svc.get_user_settings() or {}).get("total_capital") or 0.0)
+            # ETF 虽不进策略，但持仓市值要计入闸门分母（与账户快照一致）。
+            items = svc.get_favorites_list(include_quotes=True, include_data_only=True) or []
+            settings = svc.get_user_settings() or {}
+            total = float(settings.get("total_capital") or 0.0)
+            cash_now = alloc.available_cash_from_settings(settings)
         except Exception as exc:  # noqa: BLE001
             logger.warning("池闸门读取持仓失败，放行 error=%r", exc)
             return {"blocked": False, "warning": f"池规则校验已跳过（读取持仓失败：{exc}）"}
@@ -255,7 +258,11 @@ class TradeLedger:
                 "pool": None, "price": price, "industry": "",
             })
 
-        after = alloc.compute_allocation(holdings, total)
+        # 买入会消耗现金，闸门必须按「成交后现金」算；卖出不走这里。
+        cash_after = None
+        if cash_now is not None:
+            cash_after = max(0.0, cash_now - max(0, new_shares) * price)
+        after = alloc.compute_allocation(holdings, total, available_cash=cash_after)
         if not after.get("ok"):
             return {"blocked": False, "warning": f"池规则校验已跳过：{after.get('error')}"}
 
@@ -266,7 +273,9 @@ class TradeLedger:
         key = alloc.normalize_pool(pool)
         row = next((p for p in after.get("pools") or [] if p.get("pool") == key), None) if key else None
         if key and row:
-            post_weight = max(0, new_shares) * price / total * 100.0
+            # 单票上限的占比口径必须与四池页一致：真实现金时按总资产算。
+            weight_base = _f(after.get("valuation_total")) or total
+            post_weight = max(0, new_shares) * price / weight_base * 100.0
             verdict = alloc.validate_pool_trade(
                 key,
                 post_weight_pct=post_weight,

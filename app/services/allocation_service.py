@@ -50,6 +50,25 @@ def pool_label(name: Any) -> str:
     return decision_rules.pool_labels().get(key, key)
 
 
+def available_cash_from_settings(settings: Any) -> Optional[float]:
+    """从用户设置取真实现金；0 是有效值（满仓），None 表示未填/未知。
+
+    账户快照的现金有三种来源（explicit / estimated / unknown），这里只认
+    用户显式填写的「账户可用资金」。没填就返回 None，让 compute_allocation
+    退回本金口径并在返回里标明，而不是把估算值当真实值用。
+    """
+    if not isinstance(settings, dict):
+        return None
+    raw = settings.get("available_cash")
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, value) if math.isfinite(value) else None
+
+
 def holdings_from_items(items: Any, settings: Any = None) -> tuple:
     """把自选持仓 + 用户设置组装成 compute_allocation 的输入（唯一出处）。
 
@@ -137,16 +156,27 @@ def compute_allocation(
     holdings: List[Dict[str, Any]],
     total_capital: float,
     prices: Optional[Dict[str, float]] = None,
+    available_cash: Optional[float] = None,
 ) -> Dict[str, Any]:
     """计算四池实际占比、偏离、越界与集中度。
 
     holdings 每项：{secID, name?, shares, cost?, pool?, industry?, price?}
     prices 可覆盖实时价；缺失时退化用 cost 计价并标 valued_by_cost（提示估值失真）。
+
+    **占比分母**（2026-12-01 统一）：
+    - 传了 available_cash（含 0）：分母 = 持仓市值 + 真实现金 = 账户总资产，
+      现金占比 = 真实现金 / 总资产。本金只是历史投入额（有已实现盈亏/出入金），
+      用它当分母会把亏损或卖出后的账户算成"还有很多现金"——实测本金 27 万、
+      市值 22.5 万、现金 243 元，本金口径会报现金 16.72%，真实只有 0.11%。
+    - 未传 available_cash：保留旧的本金口径，兼容尚未填现金的用户与既有测试；
+      返回里标 ``valuation_basis='capital'``，上层必须如实提示这是倒推值。
     """
-    total = _f(total_capital)
-    if total <= 0:
+    base = _f(total_capital)
+    if base <= 0:
         return {"ok": False, "error": "总资金未设置或为 0，无法计算占比"}
 
+    real_cash = None if available_cash is None else max(0.0, _f(available_cash))
+    market_value = 0.0
     prices = prices or {}
     pools = decision_rules.pools()
     if not pools:
@@ -169,6 +199,7 @@ def compute_allocation(
             price = _f(item.get("cost"), 0.0)
             valued_by_cost = True
         value = shares * price
+        market_value += value
         key = normalize_pool(item.get("pool"))
         row = {
             "secID": sec,
@@ -186,6 +217,15 @@ def compute_allocation(
         bucket["value"] += value
         bucket["count"] += 1
         bucket["holdings"].append(row)
+
+    if real_cash is not None:
+        total = market_value + real_cash
+        basis = "total_assets"
+        if total <= 0:
+            return {"ok": False, "error": "持仓市值与可用资金均为 0，无法计算占比"}
+    else:
+        total = base
+        basis = "capital"
 
     pool_rows: List[Dict[str, Any]] = []
     for key, meta in pools.items():
@@ -220,7 +260,7 @@ def compute_allocation(
 
     unclassified_pct = unclassified["value"] / total * 100.0
     invested_pct = sum(p["actual_pct"] for p in pool_rows) + unclassified_pct
-    cash_pct = max(0.0, 100.0 - invested_pct)
+    cash_pct = (real_cash / total * 100.0) if real_cash is not None else max(0.0, 100.0 - invested_pct)
     cash_rule = decision_rules.cash_rules()
 
     issues: List[Dict[str, Any]] = []
@@ -255,14 +295,20 @@ def compute_allocation(
 
     return {
         "ok": True,
-        "total_capital": _r(total),
+        # total_capital 仍是用户填的本金（供收益率/前端旧文案用）；
+        # valuation_total 才是本次占比/再平衡金额的分母。
+        "total_capital": _r(base),
+        "valuation_total": _r(total),
+        "market_value": _r(market_value),
+        "available_cash": _r(real_cash) if real_cash is not None else None,
+        "valuation_basis": basis,
         "pools": pool_rows,
         "cash": {
             "target_pct": _r(_f(cash_rule.get("target_pct"), 25.0)),
             "min_pct": _r(_f(cash_rule.get("min_pct"), 10.0)),
             "max_pct": _r(_f(cash_rule.get("max_pct"), 30.0)),
             "actual_pct": _r(cash_pct),
-            "value": _r(total * cash_pct / 100.0),
+            "value": _r(real_cash if real_cash is not None else total * cash_pct / 100.0),
             "status": ("below_floor" if cash_pct < _f(cash_rule.get("min_pct"), 10.0) - 1e-9
                        else "above_target" if cash_pct > _f(cash_rule.get("target_pct"), 25.0) + 1e-9
                        else "in_band"),
@@ -289,7 +335,9 @@ def rebalance_plan(allocation: Dict[str, Any]) -> List[Dict[str, Any]]:
     if not allocation.get("ok"):
         return []
     band = _f(decision_rules.global_risk().get("rebalance_band_pp"), 3.0)
-    total = _f(allocation.get("total_capital"))
+    # 金额分母必须与占比分母一致：真实现金口径下是「市值+现金」，
+    # 否则"偏离 40pp"配"本金 27 万"算出的调仓额会与实际账户差一大截。
+    total = _f(allocation.get("valuation_total"), _f(allocation.get("total_capital")))
     plan: List[Dict[str, Any]] = []
     for item in allocation.get("pools", []):
         diff = _f(item.get("diff_pp"))
@@ -358,8 +406,10 @@ def plain_summary(allocation: Dict[str, Any],
 
     if str(cash.get("status")) == "below_floor":
         floor = _f(cash.get("min_pct"), 10.0)
+        basis_note = ("（现金由本金倒推，设置页填「账户可用资金」后按真实口径算）"
+                      if str(allocation.get("valuation_basis")) == "capital" else "")
         return _say("risk", f"现金只剩 {_f(cash.get('actual_pct')):.0f}%，低于 {floor:.0f}% 底线",
-                    "先别再加仓，留一点现金应付下跌，本身就是纪律。", "pools")
+                    "先别再加仓，留一点现金应付下跌，本身就是纪律。" + basis_note, "pools")
 
     if plan:
         worst = max(plan, key=lambda x: abs(_f(x.get("diff_pp"))))
@@ -494,32 +544,56 @@ def validate_pool_trade(
     }
 
 
-def take_profit_plan(pool_name: str, gain_pct: float) -> Dict[str, Any]:
-    """按池的止盈阶梯给出「该卖多少」。recover_principal 时用 f=1/(1+r) 动态算。"""
+def take_profit_plan(pool_name: str, gain_pct: float,
+                     context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """按池的止盈阶梯给出「该卖多少」。recover_principal 时用 f=1/(1+r) 动态算。
+
+    阶梯里有两类非百分比触发条件，以前被 ``if trigger is None: continue`` 静默跳过：
+      - dividend_yield_below_buy_ratio：当前股息率 / 买入时股息率 ≤ value
+      - reach_v3：价格摸到估值上限 V3（由卖出计划把 fair.ceiling 传进来）
+    缺数据时**不能假装没触发**，必须返回 pending 让人去补，而不是悄悄少一条规则。
+    """
     key = normalize_pool(pool_name)
     meta = decision_rules.pool(key)
     gain = _f(gain_pct)
     tiers = meta.get("take_profit") or []
+    ctx = context or {}
     matched: Optional[Dict[str, Any]] = None
+    pending: List[str] = []
     for tier in tiers:
         trigger = tier.get("trigger_pct")
-        if trigger is None:
+        if trigger is not None:
+            if gain >= _f(trigger) - 1e-9:
+                matched = tier
             continue
-        if gain < _f(trigger) - 1e-9:
-            continue
-        # 阶梯是顺序执行的：取「已达到的最高一档」，前序档视为已执行
-        matched = tier
+        kind = str(tier.get("trigger") or "")
+        if kind == "dividend_yield_below_buy_ratio":
+            raw_ratio = ctx.get("dividend_yield_ratio")
+            if raw_ratio is None:
+                pending.append("股息率档：缺当前/买入时股息率，未判定")
+                continue
+            if _f(raw_ratio) <= _f(tier.get("value"), 0.6):
+                matched = tier
+        elif kind == "reach_v3":
+            raw_v3, raw_price = ctx.get("v3_price"), ctx.get("price")
+            if raw_v3 is None or raw_price is None:
+                pending.append("V3 档：缺估值上限或现价，未判定")
+                continue
+            if _f(raw_price) >= _f(raw_v3):
+                matched = tier
     if matched is not None:
         trigger = _f(matched.get("trigger_pct"))
         sell_pct = _f(matched.get("sell_pct"), 100.0)
         if matched.get("recover_principal"):
             sell_pct = decision_rules.recover_principal_sell_pct(gain)
+        label = str(matched.get("trigger") or f"{trigger:.0f}%")
         return {
             "pool": key, "label": meta.get("label"), "triggered": True,
-            "trigger_pct": _r(trigger), "gain_pct": _r(gain),
+            "trigger": label, "trigger_pct": _r(trigger), "gain_pct": _r(gain),
             "sell_pct": _r(sell_pct),
             "recover_principal": bool(matched.get("recover_principal")),
             "note": str(matched.get("note") or ""),
+            "pending": pending,
         }
     tail = _f(meta.get("tail_drawdown_pct"), 0.0)
     return {
@@ -529,6 +603,7 @@ def take_profit_plan(pool_name: str, gain_pct: float) -> Dict[str, Any]:
                                   and _f(t.get("trigger_pct")) > gain), None),
         "tail_drawdown_pct": _r(tail) if tail else None,
         "note": f"未到止盈档；若已有利润仓，高点回撤 {tail:.0f}% 清仓" if tail else "未到止盈档",
+        "pending": pending,
     }
 
 

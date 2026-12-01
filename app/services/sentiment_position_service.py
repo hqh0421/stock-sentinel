@@ -177,27 +177,6 @@ def build_sentiment_position_policy(
             "说明接力已经不可持续"
         )
 
-    # ---------------- 与实际仓位的差距 → 可执行动作 ----------------
-    actual_pos = _f(account.get("position_ratio"))
-    gap_action = "维持"
-    if actual_pos is not None:
-        if actual_pos < pos_min - 0.03:
-            gap = pos_min - actual_pos
-            gap_action = f"低于目标下限：可用现金分批补约 {gap:.0%} 的仓位"
-            if base["action"] in ("accumulate_cash", "start_building", "hold"):
-                base["action_text"] += f"；当前实际仓位 {actual_pos:.0%} 低于目标下限，优先用现金补足"
-        elif actual_pos > pos_max + 0.03:
-            gap = actual_pos - pos_max
-            gap_action = f"高于目标上限：需要减约 {gap:.0%} 的仓位"
-            if base["action"] in ("trim", "trim_speculative", "defend"):
-                base["action_text"] += f"；当前实际仓位 {actual_pos:.0%} 高于目标上限，优先减仓落袋"
-            else:
-                base["action_text"] += (
-                    f"；当前实际仓位 {actual_pos:.0%} 偏高，建议先减到目标上限内再谈加仓"
-                )
-        else:
-            gap_action = f"在目标区间内（当前 {actual_pos:.0%}）：维持，不主动加减"
-
     # ---------------- 低位例外：不让禁买闸门锁死在最该建仓的位置 ----------------
     # 「情绪」测的是题材投机温度（涨停/连板/封板率），**不含指数方向**。
     # 所以会出现「指数在 250 日最低位，情绪却因退潮判禁买」——
@@ -233,6 +212,39 @@ def build_sentiment_position_policy(
                 f"情绪阶段「{phase_label}」本应禁买，现放开新开仓——"
                 "只做低位有价值的方向，不追高、不接题材最后一棒"
             )
+
+    # ---------------- 与实际仓位的差距 → 可执行动作 ----------------
+    # 必须在低位例外之后算：gap_action 要看「最终」是否允许买入。
+    # 曾出现过亢奋期（allow_new_buy=False）仓位低于下限时仍写
+    # 「可用现金分批补约 40%」，和同一条钉钉消息里的「禁止新增买入」直接打架。
+    actual_pos = _f(account.get("position_ratio"))
+    gap_action = "维持"
+    if actual_pos is not None:
+        if actual_pos < pos_min - 0.03:
+            gap = pos_min - actual_pos
+            if base["allow_new_buy"]:
+                gap_action = f"低于目标下限：可用现金分批补约 {gap:.0%} 的仓位"
+                if base["action"] in ("accumulate_cash", "start_building", "hold"):
+                    base["action_text"] += f"；当前实际仓位 {actual_pos:.0%} 低于目标下限，优先用现金补足"
+            else:
+                gap_action = (
+                    f"低于目标下限 {gap:.0%}，但当前阶段禁止新增买入："
+                    "不补仓、不加仓，等情绪回到修复/建仓窗口再行动"
+                )
+                base["action_text"] += (
+                    f"；当前实际仓位 {actual_pos:.0%} 低于目标下限，但本阶段禁买，暂不补足"
+                )
+        elif actual_pos > pos_max + 0.03:
+            gap = actual_pos - pos_max
+            gap_action = f"高于目标上限：需要减约 {gap:.0%} 的仓位"
+            if base["action"] in ("trim", "trim_speculative", "defend"):
+                base["action_text"] += f"；当前实际仓位 {actual_pos:.0%} 高于目标上限，优先减仓落袋"
+            else:
+                base["action_text"] += (
+                    f"；当前实际仓位 {actual_pos:.0%} 偏高，建议先减到目标上限内再谈加仓"
+                )
+        else:
+            gap_action = f"在目标区间内（当前 {actual_pos:.0%}）：维持，不主动加减"
 
     reason = str(sentiment.get("phase_reason") or sentiment.get("detail") or "").strip()
     if not reason:

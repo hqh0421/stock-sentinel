@@ -35,7 +35,8 @@ SCENARIOS = {
             "get_time_stop_report", "waive_time_stop",
             "get_sentiment_policy", "get_sentiment_history", "get_industry_valuation",
             "get_value_position", "run_factor_backtest", "evaluate_factor", "get_alert_rules",
-            "get_allocation_advice", "suggest_pool_classification",
+            "get_allocation_advice", "suggest_pool_classification", "get_dividend_yield",
+            "get_financial_report",
         ],
     },
     "sell": {
@@ -55,7 +56,8 @@ SCENARIOS = {
             "get_time_stop_report", "waive_time_stop",
             "get_sentiment_policy", "get_sentiment_history", "get_industry_valuation",
             "get_value_position",
-            "get_allocation_advice", "suggest_pool_classification",
+            "get_allocation_advice", "suggest_pool_classification", "get_dividend_yield",
+            "get_financial_report",
         ],
     },
     "review": {
@@ -112,7 +114,8 @@ SCENARIOS = {
             "get_sentiment_policy", "get_sentiment_history", "get_industry_valuation",
             "get_value_position", "get_trade_stats", "get_trade_diagnosis",
             "get_time_stop_report", "waive_time_stop",
-            "get_allocation_advice", "suggest_pool_classification",
+            "get_allocation_advice", "suggest_pool_classification", "get_dividend_yield",
+            "get_financial_report",
         ],
     },
 }

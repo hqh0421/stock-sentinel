@@ -38,22 +38,18 @@ async def lifespan(_app: FastAPI):
     """
     from .services.scheduler import scheduler
 
+    # ⚠️ 星耀常驻池必须在主线程、调度器线程启动之前建。
+    # mp.Pool 用 fork：父进程已有其它线程时，子进程继承其锁状态，SDK 登录会
+    # 永久卡死（2026-12-01 实测：worker 进程存在但 ping 180s 超时，独立进程
+    # 登录却只要 3.3s）。登录本身在子进程里做，这里只是建池，不会阻塞启动。
+    try:
+        from .services.stock_service import stock_service
+
+        stock_service.prewarm_quote_sources()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("amazingdata_warmup_task_failed error=%r", exc)
+
     scheduler.start()
-
-    # 启动即后台预热星耀常驻池：星耀慢的只是首次登录（实测 4.8~11s），
-    # 热状态批量报价 0.46s，是自选股现价的主源。服务器已下线、本地容器是
-    # 该账号唯一消费方，不存在互踢，因此无条件预热（旧版默认关的前提已不成立）。
-    import threading
-
-    def _warmup_amazingdata() -> None:
-        try:
-            from .services.stock_service import stock_service
-
-            stock_service.prewarm_quote_sources()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("amazingdata_warmup_task_failed error=%r", exc)
-
-    threading.Thread(target=_warmup_amazingdata, name="ad-warmup", daemon=True).start()
     logger.info("amazingdata_warmup_scheduled")
 
     try:

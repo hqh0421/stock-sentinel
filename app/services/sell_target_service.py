@@ -37,6 +37,46 @@ _STYLE_PARAMS: Dict[str, Dict[str, Any]] = decision_rules.sell_style_params()
 
 _LEVEL_NAMES = ("第一目标", "主目标", "延伸目标")
 
+# Agent 动态调价的硬边界。事实仍由代码算，agent 只能在证据充分时拧这几个旋钮：
+# 估值上下 10%（财报/基本面口径）、题材上下 8%、止损只允许收紧不超过 30%。
+# 绝不允许放松止损——那等于把抗单制度化。
+_ADJUST_LIMITS = {
+    "valuation_bias": (-0.10, 0.10),
+    "theme_bias": (-0.08, 0.08),
+    "stop_tighten": (0.0, 0.30),
+}
+
+
+def _normalize_adjustments(raw: Optional[Dict[str, Any]], warnings: List[str]) -> Dict[str, Any]:
+    """校验 agent 传来的调价参数；越界/无据的参数一律拒绝并留原因。"""
+    out: Dict[str, Any] = {
+        "applied": False, "valuation_bias": 0.0, "theme_bias": 0.0,
+        "stop_tighten": 0.0, "reason": "", "basis": "", "rejected": [],
+    }
+    if not raw:
+        return out
+    if not isinstance(raw, dict):
+        out["rejected"].append("adjustments 必须是对象")
+        warnings.append("Agent 调价被拒：adjustments 格式不对")
+        return out
+    reason = str(raw.get("reason") or "").strip()
+    basis = str(raw.get("basis") or "").strip()
+    out["reason"], out["basis"] = reason, basis
+    if len(reason) < 8 or len(basis) < 8:
+        out["rejected"].append("缺少理由或依据（各至少 8 字）")
+        warnings.append("Agent 调价被拒：必须同时给出 reason 与 basis，不能只报一个数字")
+        return out
+    for key, (lo, hi) in _ADJUST_LIMITS.items():
+        value = _f(raw.get(key)) or 0.0
+        if value < lo - 1e-9 or value > hi + 1e-9:
+            out["rejected"].append(f"{key}={value} 越界 [{lo}, {hi}]")
+            continue
+        out[key] = value
+    if out["rejected"]:
+        warnings.append("Agent 调价部分被拒：" + "；".join(out["rejected"]))
+    out["applied"] = any(out[k] for k in _ADJUST_LIMITS) and not out["rejected"]
+    return out
+
 
 def normalize_style(horizon: Any) -> str:
     """把任意 horizon 值归一到三种可计算风格之一。short 按波段处理（系统禁短线）。"""
@@ -395,6 +435,8 @@ def _pool_exit_plan(
     holding: bool,
     weeks_held: Optional[float] = None,
     has_started: Optional[bool] = None,
+    tp_context: Optional[Dict[str, Any]] = None,
+    override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """把四池的止盈阶梯与时间止损合成为「该卖多少股」的指令。
 
@@ -418,13 +460,14 @@ def _pool_exit_plan(
     label = str(meta.get("label") or key)
     started = (profit_pct or 0.0) > 0 if has_started is None else bool(has_started)
 
-    tp = alloc.take_profit_plan(key, profit_pct or 0.0)
+    tp = alloc.take_profit_plan(key, profit_pct or 0.0, tp_context)
     time_stop = (alloc.time_stop_state(key, weeks_held, started)
                  if weeks_held is not None else None)
 
     held = int(shares or 0)
     orders: List[Dict[str, Any]] = []
-    warnings: List[str] = []
+    warnings: List[str] = list(tp.get("pending") or [])
+    waived: List[Dict[str, Any]] = []
 
     def _make(action: str, sell_pct: float, reason: str) -> Optional[Dict[str, Any]]:
         if action == "clear":
@@ -442,17 +485,31 @@ def _pool_exit_plan(
         }
 
     # 1) 时间止损优先：满硬止损周数 → 无条件清仓；观察节点无启动 → 减半
-    if time_stop and time_stop.get("action") == "clear":
+    #    豁免期内不生成减仓指令，但必须留痕：不能让豁免变成"事实消失"。
+    time_action = (time_stop or {}).get("action")
+    if time_action in ("clear", "halve") and override:
+        waived.append({
+            "action": time_action,
+            "expires_on": override.get("expires_on"),
+            "reason": override.get("reason"),
+            "basis": override.get("basis"),
+            "would_have": time_stop.get("note") or "时间止损触发",
+        })
+        warnings.append(
+            f"时间止损已豁免至 {override.get('expires_on') or '未知日期'}："
+            f"{time_stop.get('note') or '触发减仓'}，仅记录、不生成减仓指令"
+        )
+    elif time_action == "clear":
         order = _make("clear", 100.0, time_stop.get("note") or "时间止损：无条件离场")
         if order:
             orders.append(order)
-    elif time_stop and time_stop.get("action") == "halve":
+    elif time_action == "halve":
         order = _make("reduce", 50.0, time_stop.get("note") or "时间止损：减半释放资金")
         if order:
             orders.append(order)
     # 2) 否则看止盈阶梯
     elif tp.get("triggered") and _f(tp.get("sell_pct")) > 0:
-        reason = f"{label} 已达 {tp.get('trigger_pct')}% 止盈档"
+        reason = f"{label} 已达 {tp.get('trigger') or str(tp.get('trigger_pct')) + '%'} 止盈档"
         if tp.get("recover_principal"):
             reason += "（收回本金口径）"
         if tp.get("note"):
@@ -483,6 +540,7 @@ def _pool_exit_plan(
         "take_profit": tp,
         "time_stop": time_stop,
         "orders": orders,
+        "waived": waived,
         "warnings": warnings,
     }
 
@@ -501,6 +559,11 @@ def _format_pool_exit(exit_plan: Dict[str, Any]) -> str:
         if order.get("reason"):
             seg += f" —— {order['reason']}"
         parts.append(seg)
+    for item in exit_plan.get("waived") or []:
+        parts.append(
+            f"原应{'清仓' if item.get('action') == 'clear' else '减半'}（{item.get('would_have') or '时间止损'}），"
+            f"已豁免至 {item.get('expires_on') or '未知日期'}：仅记录不执行"
+        )
     if not parts:
         return f"【四池规则·{label}】暂不触发减仓"
     return f"【四池规则·{label}】" + "；".join(parts)
@@ -529,6 +592,7 @@ def build_sell_plan(
     pool: Any = None,
     weeks_held: Optional[float] = None,
     has_started: Optional[bool] = None,
+    adjustments: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """生成多因子卖出计划。bars 为日 K 序列（升序，含 open/high/low/close/volume/pe/pb）。
 
@@ -542,6 +606,20 @@ def build_sell_plan(
     params = _STYLE_PARAMS[style]
     strategy = strategy or {}
     valuation = valuation or {}
+
+    # 四池是用户现行策略主轴：有池就用池的 sell_params 全套参数（止损/ATR/均线/
+    # 估值带宽/目标档位），不能再让 trade_strategy_*.json 里过时的 stop_loss.pct
+    # 把池口径盖掉——曾出现催化池名义 -18% 硬止损、实际按 -3% 算的错位。
+    pool_params: Dict[str, Any] = {}
+    try:
+        from .allocation_service import normalize_pool
+        pool_key = normalize_pool(pool)
+        if pool_key:
+            pool_params = decision_rules.pool_sell_params().get(pool_key) or {}
+            if pool_params:
+                params = pool_params
+    except Exception:  # noqa: BLE001 - 配置读不到就退回风格表，不能因此算不出计划
+        pool_params = {}
 
     last = bars[-1]
     close = _f(price) or _f(last.get("close"))
@@ -607,6 +685,16 @@ def build_sell_plan(
         warnings.append("ATR 计算失败，目标价距离改用百分比估算")
     if pe is None and pb is None:
         warnings.append("缺 PE/PB，估值因子不参与，本方案退化为技术面方案")
+    # 口径冲突要显式说出来，不能静默选一个：否则用户以为按 -18% 防守，实际按 -3%。
+    strategy_sl = _f((strategy.get("stop_loss") or {}).get("pct") if isinstance(strategy.get("stop_loss"), dict) else None)
+    if pool_params and strategy_sl is not None and abs(strategy_sl) != abs(_f(pool_params.get("stop_loss_default")) or 0):
+        warnings.append(
+            f"止损口径已按四池配置 {_f(pool_params.get('stop_loss_default')):.0f}% 执行；"
+            f"trade_strategy 文件仍写 {strategy_sl:.0f}%（旧口径，已不参与定价）"
+        )
+
+    # Agent 只能在证据充分时拧这几个旋钮；越界自动拒绝，绝不悄悄采纳。
+    adjustment = _normalize_adjustments(adjustments, warnings)
 
     # ---------------- 多因子 ----------------
     analysis = compute_factors(
@@ -633,6 +721,19 @@ def build_sell_plan(
         style_band=params["band"],
         bars=bars,
     )
+
+    # Agent 有据调价：估值旋钮按财报/基本面修正合理区间，题材旋钮只动情绪上限。
+    # 修正发生在目标价与三情景之前，因此后面所有价位都自动跟着走，不会"嘴上改、数字没改"。
+    if adjustment["applied"]:
+        vb, tb = adjustment["valuation_bias"], adjustment["theme_bias"]
+        for key in ("price", "low", "high"):
+            value = _f(fair.get(key))
+            if value is not None:
+                fair[key] = _round_price(value * (1 + vb))
+        ceiling = _f(fair.get("ceiling"))
+        if ceiling is not None:
+            fair["ceiling"] = _round_price(ceiling * (1 + vb + tb))
+        fair["agent_adjusted"] = True
 
     # ---------------- 技术参考位与目标价 ----------------
     levels, refs = _collect_levels(bars, close, atr_value, params)
@@ -728,7 +829,11 @@ def build_sell_plan(
     # ---------------- 止损 ----------------
     tp_cfg = strategy.get("take_profit") if isinstance(strategy.get("take_profit"), dict) else {}
     sl_cfg = strategy.get("stop_loss") if isinstance(strategy.get("stop_loss"), dict) else {}
-    sl_pct = _f(sl_cfg.get("pct"))
+    # 优先级：四池 sell_params > trade_strategy 文件 > 旧 sell_style 表。
+    # params 在有池时已经是池参数，所以这里只要先别让 sl_cfg 覆盖池口径。
+    sl_pct = _f(pool_params.get("stop_loss_default")) if pool_params else _f(sl_cfg.get("pct"))
+    if sl_pct is None:
+        sl_pct = _f(sl_cfg.get("pct"))
     if sl_pct is None:
         sl_pct = params["stop_loss_default"]
     if sl_pct > 0:
@@ -802,6 +907,16 @@ def build_sell_plan(
     else:
         stop_basis_parts_gap = False
 
+    # Agent 只能收紧止损，绝不能放松；收紧后仍要守住 1.2ATR / 2% 的防扫缓冲。
+    if adjustment["applied"] and adjustment["stop_tighten"] > 0:
+        before = stop
+        stop = stop + (close - stop) * adjustment["stop_tighten"]
+        min_gap = max(atr_value * 1.2, close * 0.02)
+        stop = min(stop, close - min_gap)
+        stop = _round_price(stop)
+        adjustment["stop_moved_from"] = before
+        adjustment["stop_moved_to"] = stop
+
     stop = _round_price(stop)
 
     stop_basis_parts: List[str] = []
@@ -826,6 +941,11 @@ def build_sell_plan(
         stop_basis_parts.append(
             f"但止损距现价至少保留 1.2 倍 ATR（{max(atr_value * 1.2, close * 0.02):.2f}）的缓冲，"
             f"避免正常日内波动就把仓位扫掉"
+        )
+    if adjustment.get("stop_moved_from") is not None:
+        stop_basis_parts.append(
+            f"Agent 依据财报/基本面把止损由 {adjustment['stop_moved_from']:.2f} "
+            f"收紧到 {adjustment['stop_moved_to']:.2f}（只允许收紧，不允许放松）"
         )
 
     stop_plan: Dict[str, Any] = {
@@ -897,9 +1017,25 @@ def build_sell_plan(
 
     # ---------------- 四池规则（止盈阶梯 + 时间止损）----------------
     # 先算再排版：warnings 才能和别的提示一起进正文，不用在末尾手工补一遍。
+    # V3 = 估值上限（含题材溢价的 ceiling）：配置里 reach_v3 一直是空档，
+    # 现在明确落到 fair.ceiling 上，价格摸到它就是尾仓收尾点。
+    # 股息率档需要「当前股息率 / 买入时股息率」，本模块没有这两个数，
+    # 传了才判、没传就在 pending 里说清楚，绝不静默跳过。
+    tp_context: Dict[str, Any] = {
+        "price": close,
+        "v3_price": _f(fair.get("ceiling")) if isinstance(fair, dict) else None,
+        "dividend_yield_ratio": _f((valuation or {}).get("dividend_yield_ratio")),
+    }
+    try:
+        from .time_stop_service import active_override
+        time_override = active_override(code)
+    except Exception:  # noqa: BLE001 - 豁免表读不到时按"无豁免"处理，不能因此不出计划
+        time_override = None
+
     pool_exit = _pool_exit_plan(
         pool=pool, profit_pct=profit_pct, shares=shares, close=close,
         holding=holding, weeks_held=weeks_held, has_started=has_started,
+        tp_context=tp_context, override=time_override,
     )
     warnings.extend(pool_exit.get("warnings") or [])
 
@@ -918,6 +1054,16 @@ def build_sell_plan(
     # 减仓指令单独附在末尾，避免和多因子档位混在一起分不清该听哪个
     if pool_exit.get("applied"):
         text = text + "\n\n" + _format_pool_exit(pool_exit)
+    if adjustment["applied"]:
+        bits = []
+        if adjustment["valuation_bias"]:
+            bits.append(f"估值中枢 {adjustment['valuation_bias']:+.0%}")
+        if adjustment["theme_bias"]:
+            bits.append(f"题材上限 {adjustment['theme_bias']:+.0%}")
+        if adjustment["stop_tighten"]:
+            bits.append(f"止损收紧 {adjustment['stop_tighten']:.0%}")
+        text += (f"\n\n【Agent 有据调价】{'、'.join(bits)}；理由：{adjustment['reason']}；"
+                 f"依据：{adjustment['basis']}（越界参数已自动拒绝，止损只收紧不放松）")
 
     return {
         "ok": True,
@@ -943,6 +1089,7 @@ def build_sell_plan(
         "archetype_label": analysis["archetype_label"],
         "fair_value": fair,
         "valuation_blocked": valuation_blocked,
+        "agent_adjustment": adjustment,
         "targets": targets,
         "stop_loss": stop_plan,
         "risk_reward": risk_reward,

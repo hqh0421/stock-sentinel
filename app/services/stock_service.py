@@ -43,6 +43,10 @@ from ..db import store as db_store
 
 logger = logging.getLogger("app.market_data")
 
+# httpx 的 timeout 管不到 DNS 解析：实测 getaddrinfo 失败会白等约 4s，
+# 首屏指数接口因此从 <1s 变成 7.1s。DNS 失败后短暂封禁该回退域名。
+_INDEX_BACKUP_DNS_BLOCK_UNTIL = 0.0
+
 
 def _friendly_error(exc: Exception) -> str:
     """把第三方库的原始异常压成一句人话。
@@ -792,6 +796,12 @@ class StockService:
                 return None
             logger.info("source_cache_hit key=%s", key)
             return copy.deepcopy(cached.get('data'))
+
+    def _peek_source_cache(self, key: str) -> Any:
+        """取缓存原值（即使已过期），供双源失败时兜底；`_get_source_cache` 会删除过期项。"""
+        with self._source_cache_lock:
+            cached = self._source_cache.get(key)
+            return copy.deepcopy(cached.get('data')) if cached else None
 
     def _set_source_cache(self, key: str, data: Any) -> None:
         with self._source_cache_lock:
@@ -2861,7 +2871,8 @@ class StockService:
                 results.append(quote)
         return results
 
-    def get_favorites_list(self, force_refresh: bool = False, include_quotes: bool = True) -> List[Dict[str, Any]]:
+    def get_favorites_list(self, force_refresh: bool = False, include_quotes: bool = True,
+                           include_data_only: bool = False) -> List[Dict[str, Any]]:
         # 不再预拉全市场快照：下游 get_favorites_spot 在批量源取不到票时才会去拉，
         # 避免「首页刷新就扫一遍东财 59 页」这种既慢又容易被限流的开销。
 
@@ -2881,6 +2892,12 @@ class StockService:
             sec_id = item.get('secID')
             if not sec_id:
                 return None
+            # ETF/场内基金只做记账，不进自选显示、监控和分析链路。
+            # 持仓记录必须保留在 favorites 表里：账户快照的市值就是按它算的。
+            if not include_data_only:
+                from .market_gateway import is_data_only
+                if is_data_only(sec_id):
+                    return None
             digits = self._normalize_stock_code(sec_id)['digits']
             spot = self.get_stock_spot_info(sec_id) if include_quotes else {}
             price = self._to_float((spot or {}).get('price')) or 0.0
@@ -3121,9 +3138,24 @@ class StockService:
         settings = self.get_user_settings() or {}
         min_ticket = self._to_float(settings.get('min_trade_amount')) or 5000.0
 
+        # 防御：调用方可能把监控结果（check_strategy 的返回）当 items 传进来，
+        # 那份数据只有 secID/price/信号，没有 shares/cost。直接用会把持仓市值
+        # 算成 0、仓位显示 0%（钉钉情绪提醒踩过）。一只带持仓的都没有时，
+        # 退回 favorites 真实口径，而不是造一个"假空仓"出来。
+        if items is not None:
+            has_position = any(
+                isinstance(it, dict) and int(self._to_float(it.get('shares')) or 0) > 0
+                for it in items
+            )
+            if not has_position:
+                try:
+                    items = self.get_favorites_list(include_quotes=True, include_data_only=True)
+                except Exception:
+                    items = []
+
         if items is None:
             try:
-                items = self.get_favorites_list(include_quotes=True)
+                items = self.get_favorites_list(include_quotes=True, include_data_only=True)
             except Exception:
                 items = []
 
@@ -3326,13 +3358,18 @@ class StockService:
         if shares > 0 and has_sell:
             reduce_amount = min(cost_amount, total_capital * max(add_pct, 5.0) / 100.0)
             reduce_shares = min(shares, round_lot(reduce_amount / current_price))
+            # current_pct 是「持仓成本 / 本金」，扣减也必须按同一口径算。
+            # 原来用减仓市值去扣成本占比，卖光一只票还会剩「目标仓位 0.07%」
+            # 这种不存在的碎数，钉钉里看着像系统算错了。
+            unit_cost = cost if cost > 0 else current_price
+            target_after = (shares - reduce_shares) * unit_cost / total_capital * 100.0
             plan.update({
                 'suggestion': 'reduce',
                 'suggestion_text': '持仓中出现卖出信号，建议减仓',
                 'suggestion_reason': 'sell_signal',
                 'suggest_shares': reduce_shares,
                 'suggest_amount': round(reduce_shares * current_price, 2),
-                'target_pct': round(max(0.0, current_pct - (reduce_shares * current_price / total_capital * 100.0)), 2),
+                'target_pct': round(max(0.0, target_after), 2),
             })
             return plan
 
@@ -3847,12 +3884,14 @@ class StockService:
         这是页面打开后的**第一个**请求，所以对延迟最敏感。原实现走
         `ak.stock_zh_index_spot_sina()`，它内部要**串行翻 8 页**（实测 9–11 秒）
         才凑齐全量 562 行，而我们只需要 3 行。现改为腾讯批量接口（实测 ~0.3 秒），
-        新浪只作为回退，并加 10 秒缓存（非交易时段 60 秒，收盘价不会变）。
+        回退依次走东财、腾讯 ifzq（另一个域名），并加 10 秒缓存（非交易时段 60 秒）。
         """
         targets = self._INDEX_TARGETS
         ttl = 10.0 if is_trading_now() else 60.0
         cache_key = self._source_cache_key('market_indices')
 
+        # `_get_source_cache` 会把过期项删掉，先留一份用于双源失败时的 stale 兜底
+        stale = self._peek_source_cache(cache_key)
         cached = self._get_source_cache(cache_key, ttl)
         if isinstance(cached, list) and cached:
             return {'data': cached}
@@ -3864,15 +3903,26 @@ class StockService:
             cached = self._get_source_cache(cache_key, ttl)
             if isinstance(cached, list) and cached:
                 return {'data': cached}
-            result = self._fetch_indices_tencent(targets) or self._fetch_indices_sina(targets)
+            result = self._fetch_indices_tencent(targets)
+            if not result:
+                logger.warning('market_indices_tencent_empty fallback=backup')
+                result = self._fetch_indices_backup(targets)
+            if not result:
+                result = self._fetch_indices_ifzq(targets)
             if result:
                 self._set_source_cache(cache_key, result)
-            return {'data': result}
+                return {'data': result}
+            # 所有源都拿不到：宁可显示上一次的值，也不要让首屏卡住或空白
+            if isinstance(stale, list) and stale:
+                logger.warning('market_indices_stale_fallback rows=%s', len(stale))
+                return {'data': stale}
+            self._set_source_cache(cache_key, [])
+            return {'data': []}
         finally:
             lock.release()
 
     def _fetch_indices_tencent(self, targets) -> List[Dict[str, Any]]:
-        """腾讯批量快照取指数，失败返回空列表（由调用方回退新浪）。"""
+        """腾讯批量快照取指数，失败返回空列表（由调用方回退其它源）。"""
         try:
             quotes = self._tencent_tool.fetch_quotes([symbol for symbol, _ in targets]) or {}
         except Exception as exc:  # noqa: BLE001
@@ -3900,29 +3950,106 @@ class StockService:
             logger.info('market_indices_source=tencent rows=%s', len(result))
         return result
 
-    def _fetch_indices_sina(self, targets) -> List[Dict[str, Any]]:
-        """回退链路：akshare 新浪全量快照（慢，仅当腾讯不可用时才走）。"""
-        result: List[Dict[str, Any]] = []
+    def _fetch_indices_backup(self, targets) -> List[Dict[str, Any]]:
+        """轻量回退：东财指数批量快照（实测 ~0.15s）。
+
+        原来这里走 `ak.stock_zh_index_spot_sina()`：它内部串行翻 8 页，
+        实测 7~10 秒，而且新浪偶发返回 HTML（`<`），json 解析直接失败。
+        首屏第一个请求卡在回退链路上，页面看着就像阻塞。只取这 3 个指数。
+        """
+        import httpx
+
+        global _INDEX_BACKUP_DNS_BLOCK_UNTIL
+        if time.time() < _INDEX_BACKUP_DNS_BLOCK_UNTIL:
+            return []
+        secid_by_symbol = {
+            'sh000001': '1.000001',
+            'sz399001': '0.399001',
+            'sz399006': '0.399006',
+        }
+        ids = [secid_by_symbol.get(symbol) for symbol, _ in targets]
+        if any(not sid for sid in ids):
+            logger.warning('market_indices_backup_unknown_symbol')
+            return []
         try:
-            df = self._market_tool.get_market_indices_df()
-            columns = [str(col) for col in df.columns]
-            code_col = self._first_existing_column(columns, ['代码', 'code', 'symbol', 'ticker'], 0)
-            for digits, name in targets:
-                row = df[df[code_col].astype(str) == digits]
-                if not row.empty:
-                    item = row.iloc[0].to_dict()
+            with httpx.Client(timeout=2.0, trust_env=False, follow_redirects=False) as client:
+                resp = client.get(
+                    'https://push2.eastmoney.com/api/qt/ulist.np/get',
+                    params={
+                        'secids': ','.join(ids),
+                        'fields': 'f2,f3,f4,f6,f12,f14',  # 最新价/涨跌幅/涨跌额/成交额/代码/名称
+                        'fltt': '2',
+                    },
+                    headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://quote.eastmoney.com/'},
+                )
+            payload = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('market_indices_backup_failed error=%r', exc)
+            text = str(exc).lower()
+            if 'no address associated' in text or 'nodename nor servname' in text or 'temporary failure in name resolution' in text:
+                _INDEX_BACKUP_DNS_BLOCK_UNTIL = time.time() + 30.0
+                logger.warning('market_indices_backup_dns_blocked sec=30')
+            return []
+        rows = ((payload or {}).get('data') or {}).get('diff') or []
+        by_code = {str(row.get('f12')): row for row in rows if isinstance(row, dict)}
+        result: List[Dict[str, Any]] = []
+        for symbol, name in targets:
+            row = by_code.get(symbol[-6:])
+            price = self._to_float(row.get('f2')) if row else None
+            if price is None:
+                continue
+            result.append({
+                'name': name,
+                'code': symbol,
+                'price': price,
+                'change': self._to_float(row.get('f3')),
+                'amount': self._to_float(row.get('f6')),
+                'date': datetime.datetime.now().strftime('%Y-%m-%d'),
+            })
+        if result:
+            logger.info('market_indices_source=backup rows=%s', len(result))
+        return result
+
+    def _fetch_indices_ifzq(self, targets) -> List[Dict[str, Any]]:
+        """最后一道回退：腾讯 ifzq 域名（与 qt.gtimg.cn 不同域名，DNS 抖动时可活）。
+
+        分钟接口的 qt 字段带最新快照；开盘前 rows 可能只有 1 个点，但价格有效。
+        """
+        import httpx
+
+        result: List[Dict[str, Any]] = []
+        today = datetime.datetime.now().strftime('%Y-%m-%d')
+        try:
+            with httpx.Client(timeout=2.0, trust_env=False, follow_redirects=False) as client:
+                for symbol, name in targets:
+                    try:
+                        payload = client.get(
+                            'https://web.ifzq.gtimg.cn/appstock/app/minute/query',
+                            params={'code': symbol},
+                            headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://gu.qq.com/'},
+                        ).json()
+                        qt = (((payload or {}).get('data') or {}).get(symbol) or {}).get('qt') or {}
+                        quote = qt.get(symbol) or []
+                    except Exception:
+                        continue
+                    if len(quote) < 38:
+                        continue
+                    price = self._to_float(quote[3])
+                    if price is None:
+                        continue
+                    amount = self._to_float(quote[37])
                     result.append({
                         'name': name,
-                        'code': digits,
-                        'price': self._to_float(self._get_row_value(item, columns, ['最新价', 'price', 'last_price', 'close'], 2)),
-                        'change': self._to_float(self._get_row_value(item, columns, ['涨跌幅', 'pct_chg', 'change_percent'], 4)),
-                        'amount': self._to_float(self._get_row_value(item, columns, ['成交额', 'amount', 'turnover'], 6)),
-                        'date': datetime.datetime.now().strftime('%Y-%m-%d'),
+                        'code': symbol,
+                        'price': price,
+                        'change': self._to_float(quote[32]),
+                        'amount': amount * 10000.0 if amount is not None else None,
+                        'date': today,
                     })
         except Exception as exc:  # noqa: BLE001
-            logger.warning('market_indices_sina_failed error=%r', exc)
+            logger.warning('market_indices_ifzq_failed error=%r', exc)
         if result:
-            logger.info('market_indices_source=sina rows=%s', len(result))
+            logger.info('market_indices_source=ifzq rows=%s', len(result))
         return result
 
     def get_chip_distribution(self, code: str, kline_data: List[Dict[str, Any]] = None) -> Dict[str, Any]:

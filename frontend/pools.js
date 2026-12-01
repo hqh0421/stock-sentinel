@@ -52,10 +52,14 @@ function renderPoolsRisk() {
   const cash = a.cash || {};
   const issues = a.issues || [];
   const unclassified = a.unclassified || {};
+  // 占比分母统一为「市值 + 真实现金」；本金只是历史投入额，不能当总资产用。
+  const basisText = a.valuation_basis === "total_assets"
+    ? `账户总资产 ${formatCurrency(a.valuation_total ?? a.total_capital)} 元（本金 ${formatCurrency(a.total_capital)} + 现金 ${formatCurrency(a.available_cash ?? 0)}）`
+    : `本金 ${formatCurrency(a.total_capital)} 元（未填可用现金，占比按本金倒推）`;
   const parts = [
     `<span class="font-semibold">现金 ${formatNumber(cash.actual_pct)}%</span>`,
     `<span class="text-ink-faint">目标 ${formatNumber(cash.target_pct, 0)}% · 下限 ${formatNumber(cash.min_pct, 0)}%</span>`,
-    `<span class="text-ink-faint">总资金 ${formatCurrency(a.total_capital)} 元</span>`,
+    `<span class="text-ink-faint">${basisText}</span>`,
   ];
   if (unclassified.count) {
     parts.push(`<span class="text-amber-700">未分类 ${unclassified.count} 只 / ${formatNumber(unclassified.pct)}%</span>`);

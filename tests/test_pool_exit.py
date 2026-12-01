@@ -99,5 +99,64 @@ class TestPoolExitGuards(unittest.TestCase):
         self.assertIn("暂不触发", _format_pool_exit(plan))
 
 
+class TestPreviouslySkippedTiers(unittest.TestCase):
+    """配置里写了、但 take_profit_plan 以前静默跳过的两类触发条件。"""
+
+    def test_reach_v3_pending_without_context(self):
+        plan = _pool_exit_plan("value", 50.0, 1000, 10.0, True)
+        self.assertTrue(any("V3 档" in w for w in plan["warnings"]), plan["warnings"])
+        self.assertEqual(plan["take_profit"]["trigger_pct"], 50.0)
+        self.assertTrue(plan["take_profit"]["recover_principal"])
+
+    def test_reach_v3_triggers_at_ceiling(self):
+        # 只给 V3 档：gain 未到 50% 的第一档，但价格摸到估值上限 → 尾仓收尾
+        plan = _pool_exit_plan("value", 10.0, 1000, 10.0, True,
+                               tp_context={"price": 10.0, "v3_price": 10.0})
+        self.assertEqual(len(plan["orders"]), 1)
+        self.assertEqual(plan["take_profit"]["trigger"], "reach_v3")
+
+    def test_dividend_yield_tier_pending(self):
+        plan = _pool_exit_plan("dividend", 5.0, 1000, 10.0, True)
+        self.assertTrue(any("股息率档" in w for w in plan["warnings"]), plan["warnings"])
+
+    def test_dividend_yield_tier_triggers_with_ratio(self):
+        plan = _pool_exit_plan("dividend", 5.0, 1000, 10.0, True,
+                               tp_context={"dividend_yield_ratio": 0.55})
+        self.assertEqual(len(plan["orders"]), 1)
+        self.assertEqual(plan["take_profit"]["trigger"], "dividend_yield_below_buy_ratio")
+
+
+class TestTimeStopOverrideInSellPlan(unittest.TestCase):
+    def test_override_waives_clear_but_keeps_trace(self):
+        override = {"expires_on": "2026-12-31", "reason": "等反弹兑现", "basis": "题材未炒作"}
+        plan = _pool_exit_plan("catalyst", 20.0, 1000, 10.0, True,
+                               weeks_held=9.0, override=override)
+        self.assertEqual(plan["orders"], [])
+        self.assertEqual(len(plan["waived"]), 1)
+        self.assertTrue(any("豁免" in w for w in plan["warnings"]), plan["warnings"])
+        self.assertIn("豁免", _format_pool_exit(plan))
+
+
+class TestAgentAdjustmentBounds(unittest.TestCase):
+    def test_rejects_out_of_range_and_missing_basis(self):
+        from app.services.sell_target_service import _normalize_adjustments
+        warnings = []
+        out = _normalize_adjustments(
+            {"valuation_bias": 0.5, "reason": "我觉得能涨", "basis": "直觉"}, warnings)
+        self.assertFalse(out["applied"])
+        self.assertTrue(out["rejected"])
+        self.assertTrue(warnings)
+
+    def test_accepts_bounded_adjustment_with_evidence(self):
+        from app.services.sell_target_service import _normalize_adjustments
+        out = _normalize_adjustments({
+            "valuation_bias": 0.08, "stop_tighten": 0.2,
+            "reason": "三季报净利同比转正", "basis": "公司2026Q3财报披露净利由亏转盈",
+        }, [])
+        self.assertTrue(out["applied"])
+        self.assertAlmostEqual(out["valuation_bias"], 0.08)
+        self.assertAlmostEqual(out["stop_tighten"], 0.2)
+
+
 if __name__ == "__main__":
     unittest.main()

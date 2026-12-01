@@ -19,13 +19,16 @@ handler 统一签名：`(args: dict) -> dict`
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+from ..core.context import current_user_id
 from ..core.trading_time import market_clock, trading_status
+from ..db import store as db_store
 from ..services.backtest_service import backtest_service
 from ..services.sell_target_service import build_sell_plan, normalize_style
 from ..services.stock_service import stock_service
@@ -1128,6 +1131,9 @@ def tool_sell_target(args: Dict[str, Any]) -> Dict[str, Any]:
     """
     code = str(args.get("code") or "").strip()
     style_arg = str(args.get("style") or "").strip().lower()
+    # Agent 有据调价：只接受 valuation_bias / theme_bias / stop_tighten 三个旋钮，
+    # 且必须给 reason + basis；越界和放松止损由 build_sell_plan 统一拒绝。
+    adjustments = args.get("adjustments")
 
     settings = stock_service.get_user_settings() or {}
     default_style = style_arg or str(settings.get("investment_style") or "").strip().lower() or "long"
@@ -1154,6 +1160,14 @@ def tool_sell_target(args: Dict[str, Any]) -> Dict[str, Any]:
 
     plans: List[Dict[str, Any]] = []
     texts: List[str] = []
+    # 股息池的「股息率跌破买入时 60%」档需要建仓日；favorites 没有 buy_date，
+    # 只能从流水 FIFO 反推。只读一次，别在循环里反复查库。
+    try:
+        from ..services.time_stop_service import resolve_entry
+        _trade_records = trade_ledger.list_trades(limit=20000)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("sell_entry_records_failed error=%r", exc)
+        _trade_records, resolve_entry = [], None
     for it in targets:
         secid = str(it.get("secID") or "").strip()
         if not secid:
@@ -1201,6 +1215,30 @@ def tool_sell_target(args: Dict[str, Any]) -> Dict[str, Any]:
             except ValueError:
                 weeks_held = None
 
+        # 股息率只在股息池需要：其它池算了也是白拉一次外部接口，拖慢整批计划。
+        # 口径与 pending 由 dividend_yield_service 统一负责，这里只负责把值送到
+        # take_profit_plan 认得的字段上。
+        dividend_yield: Optional[Dict[str, Any]] = None
+        valuation_ctx = dict(context.get("valuation") or {})
+        try:
+            from ..services.allocation_service import normalize_pool
+            from ..services.dividend_yield_service import get_dividend_yield
+            if normalize_pool(it.get("pool")) == "dividend" and shares > 0:
+                entry: Dict[str, Any] = {"available": False}
+                if resolve_entry is not None:
+                    entry = resolve_entry(_trade_records, secid, shares) or {}
+                entry_day = str(entry.get("weighted_entry_date") or entry.get("entry_date") or "")[:10]
+                last_close = _f(bars[-1].get("close")) if bars else None
+                dividend_yield = get_dividend_yield(
+                    secid, price=last_close, cost=cost or None, entry_date=entry_day or None,
+                )
+                if dividend_yield.get("ratio") is not None:
+                    valuation_ctx["dividend_yield_ratio"] = dividend_yield["ratio"]
+        except Exception as exc:  # noqa: BLE001 - 股息率算不出只影响该档判定，不能拖垮卖出计划
+            logger.warning("sell_dividend_yield_failed code=%s error=%r", secid, exc)
+            if dividend_yield is None:
+                dividend_yield = {"ok": False, "pending": [f"股息率计算异常：{type(exc).__name__}"]}
+
         plan = build_sell_plan(
             code=secid,
             bars=bars,
@@ -1210,7 +1248,7 @@ def tool_sell_target(args: Dict[str, Any]) -> Dict[str, Any]:
             strategy=strategy,
             name=name,
             fundamentals=context.get("fundamentals") or {},
-            valuation=context.get("valuation") or {},
+            valuation=valuation_ctx,
             industry_stats=context.get("industry_stats") or {},
             industry_name=context.get("industry_name") or str(profile.get("industry") or ""),
             industry_cycle=context.get("industry_cycle") or {},
@@ -1221,10 +1259,45 @@ def tool_sell_target(args: Dict[str, Any]) -> Dict[str, Any]:
             market_sentiment=context.get("sentiment") or {},
             pool=it.get("pool"),
             weeks_held=weeks_held,
+            adjustments=adjustments,
         )
         if not plan.get("ok"):
             texts.append(f"{secid} {plan.get('error') or '计算失败'}")
             continue
+        if dividend_yield is not None:
+            plan["dividend_yield"] = dividend_yield
+            cur, buy, ratio = (dividend_yield.get("current_yield_pct"),
+                               dividend_yield.get("buy_yield_pct"),
+                               dividend_yield.get("ratio"))
+            if cur is not None and buy is not None:
+                detail = f"股息率：当前 {cur:.2f}% / 买入时 {buy:.2f}% = {ratio:.2f} 倍" if ratio is not None \
+                    else f"股息率：当前 {cur:.2f}%，买入时数据不足，比值未判定"
+                plan["text"] += "\n" + detail
+            elif dividend_yield.get("pending"):
+                plan["text"] += "\n股息率档：" + "；".join(list(dividend_yield["pending"])[:2])
+        adj = plan.get("agent_adjustment") or {}
+        if adj.get("applied"):
+            # 调价属于「改变了给用户的建议价」，必须可追溯：谁、何时、凭什么、改了哪些数。
+            try:
+                db_store.add_audit_log(
+                    user_id=current_user_id(),
+                    created_at=datetime.datetime.now().isoformat(timespec="seconds"),
+                    method="ADJUST",
+                    path="sell_target",
+                    status=200,
+                    detail=json.dumps({
+                        "code": secid,
+                        "valuation_bias": adj.get("valuation_bias"),
+                        "theme_bias": adj.get("theme_bias"),
+                        "stop_tighten": adj.get("stop_tighten"),
+                        "reason": adj.get("reason"),
+                        "basis": adj.get("basis"),
+                        "targets": [t.get("price") for t in (plan.get("targets") or [])],
+                        "stop": (plan.get("stop_loss") or {}).get("price"),
+                    }, ensure_ascii=False)[:2000],
+                )
+            except Exception as exc:  # noqa: BLE001 - 审计失败不能让卖出计划出不来
+                logger.warning("sell_adjust_audit_failed code=%s error=%r", secid, exc)
         plans.append(plan)
         texts.append(plan["text"])
 
@@ -1241,6 +1314,111 @@ def tool_sell_target(args: Dict[str, Any]) -> Dict[str, Any]:
     if len(plans) > 1:
         header += f"，共 {len(plans)} 只持仓"
     return _ok(header + "\n\n" + "\n\n".join(texts), plans, "本地计算 + 日K线 + 财报 + 申万行业指数")
+
+
+def tool_dividend_yield(args: Dict[str, Any]) -> Dict[str, Any]:
+    """个股股息率：当前 TTM / 买入时 TTM / 两者比值。用户问分红、股息率、股息池要不要换时必调。"""
+    code = str(args.get("code") or "").strip()
+    if not code:
+        return _err("请给股票代码，例如 601318.SH", "dividend_yield")
+
+    from ..services.dividend_yield_service import get_dividend_yield
+    from ..services.stock_service import stock_service
+
+    price = _f(args.get("price"))
+    cost = _f(args.get("cost"))
+    entry_date = str(args.get("entry_date") or "").strip()[:10]
+    if price is None:
+        try:
+            bars = stock_service.get_k_line_data(code, frequency="d", caller="dividend_tool")
+            if bars:
+                price = _f(bars[-1].get("close"))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("dividend_tool_price_failed code=%s error=%r", code, exc)
+
+    # 没显式给成本/建仓日就从持仓与流水补：favorites 没有 buy_date，只能 FIFO 反推。
+    if cost is None or not entry_date:
+        try:
+            favorites = stock_service.get_favorites_list(include_quotes=False) or []
+            match = _match_favorite(code, favorites)
+            if match is not None:
+                secid = str(match.get("secID") or code)
+                if cost is None:
+                    cost = _f(match.get("cost"))
+                if not entry_date:
+                    from ..services.time_stop_service import resolve_entry
+                    from ..services.trade_ledger import trade_ledger
+
+                    entry = resolve_entry(
+                        trade_ledger.list_trades(limit=20000), secid,
+                        int(_f(match.get("shares")) or 0),
+                    ) or {}
+                    entry_date = str(entry.get("weighted_entry_date") or entry.get("entry_date") or "")[:10]
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("dividend_tool_entry_failed code=%s error=%r", code, exc)
+
+    result = get_dividend_yield(
+        code, price=price, cost=cost, entry_date=entry_date or None,
+        force=bool(args.get("force")),
+    )
+    cur, buy, ratio = (result.get("current_yield_pct"),
+                       result.get("buy_yield_pct"), result.get("ratio"))
+    lines = [f"{result['code']} 股息率（近 12 个月已实施派息口径）："]
+    if cur is not None:
+        lines.append(f"- 当前：{cur:.2f}%（每股派息 {result.get('ttm_dps')} 元 / 现价）")
+    if buy is not None:
+        lines.append(f"- 买入时：{buy:.2f}%（截至 {entry_date or '建仓日'} 的 TTM / 持仓成本）")
+    if ratio is not None:
+        lines.append(f"- 当前/买入时 = {ratio:.2f} 倍（≤0.6 触发股息池清仓档）")
+    for p in result.get("pending") or []:
+        lines.append(f"- 未判定：{p}")
+    lines.append(f"- 口径：每 10 股派息 ÷10，只认「实施」且除权除息日在近 12 个月内；"
+                 f"12h 缓存（内存 + SQLite）。")
+    return _ok("\n".join(lines), result, "分红明细（akshare）+ 12h 缓存")
+
+
+def tool_financial_report(args: Dict[str, Any]) -> Dict[str, Any]:
+    """财报原始数据：关键指标快照 + 利润表/资产负债表/现金流量表（最近若干期）。"""
+    code = str(args.get("code") or "").strip()
+    if not code:
+        return _err("请给股票代码，例如 601318.SH", "financial_report")
+
+    from ..services.financial_report_service import get_financial_report
+
+    periods = int(_f(args.get("periods")) or 4)
+    result = get_financial_report(
+        code, statements=args.get("statements"), periods=periods,
+        force=bool(args.get("force")),
+    )
+    ind = result.get("indicators") or {}
+    lines = [f"{result['code']} 财报（最近 {periods} 期）"]
+    if ind.get("ok"):
+        bits = [f"报告期 {ind.get('report_date', '-')}"]
+        for key, label in (("roe", "ROE"), ("rev_growth", "营收增速"),
+                           ("profit_growth", "净利增速"), ("gross_margin", "毛利率"),
+                           ("net_margin", "净利率"), ("ocf_to_profit", "经营现金流/净利")):
+            value = ind.get(key)
+            if value is not None and value == value:  # NaN 不是数据，别显示 nan%
+                bits.append(f"{label} {value:.2f}%")
+        yoy = result.get("yoy") or {}
+        if yoy.get("report_date"):
+            # 季节性纪律：比去年同期，不比上一个季度。增长类字段本身就是同比口径，
+            # 这里只列水平类指标，避免「同比的同比」误导。
+            same = []
+            for label in ("ROE", "净利率", "毛利率", "经营现金流/净利"):
+                cell = (yoy.get("fields") or {}).get(label)
+                if cell:
+                    same.append(f"{label} {cell['previous']:.2f}%→{cell['current']:.2f}%")
+            bits.append(f"去年同期 {yoy['report_date']}" + ("：" + "、".join(same) if same else ""))
+        lines.append("- 关键指标：" + "、".join(bits))
+    for key, stmt in (result.get("statements") or {}).items():
+        dates = stmt.get("report_dates") or []
+        lines.append(f"- {stmt.get('label') or key}：{len(dates)} 期（{', '.join(dates[:4])}）"
+                     if dates else f"- {stmt.get('label') or key}：{stmt.get('error') or '无数据'}")
+    lines.append("- ⚠️ " + result["caveat"])
+    for p in result.get("pending") or []:
+        lines.append("- 未判定：" + p)
+    return _ok("\n".join(lines), result, "新浪财报指标 + 三大报表（3 天缓存）")
 
 
 def tool_value_position(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1774,7 +1952,9 @@ def tool_allocation_advice(args: Dict[str, Any]) -> Dict[str, Any]:
     try:
         from ..services import allocation_service as alloc
 
-        items = stock_service.get_favorites_list(include_quotes=True) or []
+        # include_data_only=True：ETF 不进策略，但账户市值必须算上它，
+        # 与账户快照/四池页/买入闸门同口径。
+        items = stock_service.get_favorites_list(include_quotes=True, include_data_only=True) or []
         settings = stock_service.get_user_settings() or {}
         total = _f(settings.get("total_capital")) or 0.0
         holdings = [
@@ -1789,7 +1969,8 @@ def tool_allocation_advice(args: Dict[str, Any]) -> Dict[str, Any]:
             }
             for item in items
         ]
-        result = alloc.compute_allocation(holdings, total)
+        result = alloc.compute_allocation(
+            holdings, total, available_cash=alloc.available_cash_from_settings(settings))
         if not result.get("ok"):
             return _err(f"四池体检不可用：{result.get('error')}", "four_pools")
 
@@ -1807,7 +1988,14 @@ def tool_allocation_advice(args: Dict[str, Any]) -> Dict[str, Any]:
         return _err(f"四池体检失败：{exc}", "four_pools")
 
     status_label = {"under": "低配", "over": "超配", "in_band": "区间内"}
-    lines = ["四池配置（目标 / 实际 / 偏离）"]
+    if str(result.get("valuation_basis")) == "total_assets":
+        basis_line = (f"四池配置（目标 / 实际 / 偏离）｜分母 = 账户总资产 "
+                      f"{_f(result.get('valuation_total')):,.0f} 元"
+                      f"（市值 {_f(result.get('market_value')):,.0f} + 现金 "
+                      f"{_f(result.get('available_cash')):,.0f}）")
+    else:
+        basis_line = "四池配置（目标 / 实际 / 偏离）｜⚠ 未填可用现金，占比按本金倒推"
+    lines = [basis_line]
     for item in result["pools"]:
         lines.append(
             f"- {item['label']}：目标 {item['target_pct']:.0f}%（{item['min_pct']:.0f}~{item['max_pct']:.0f}%），"
@@ -1924,12 +2112,14 @@ TOOL_SPECS: List[ToolSpec] = [
     # 持仓
     ToolSpec("list_favorites", "持仓", "取自选股与持仓：代码、名称、持股数、成本、现价、浮盈亏、所属池", {"with_quotes": "是否附实时行情，默认 true；只想看列表时传 false 更快"}, "read", tool_favorites),
     ToolSpec("get_position_summary", "持仓", "组合视角汇总：总市值、浮动盈亏、个股权重、行业暴露、最大单一标的、接近止损的标的。做风险判断必用", {}, "read", tool_position_summary),
-    ToolSpec("get_sell_target", "持仓", "多因子卖出方案：① 三套情景目标价（保守/基线/激进，各自带目标阶梯、减仓比例、触发条件）② 当前该用的退出策略（接力跟随/退潮防御/逻辑止损/低位均值回归/逢高减/按阶梯，含硬止损、结构止损、移动止盈三条线）③ 因子明细（估值 PE/PB 分位+申万行业比较、财报 ROE/增速、行业与个股周期、题材情绪）④ 市场情绪与个股情绪定位（连板/炸板/板块联动）⑤ **低位价值视图（近一年有没有炒作过、现在是不是低位、深跌是否构成均值回归机会、安全边际）**。**给任何卖出价位或止盈止损建议前必调本工具**，禁止自己拍价位", {"code": "股票代码；不传则对全部持仓批量计算", "style": "仅供假设推演的内部风格覆盖：long | mid_long | swing；默认按持仓所属池自动映射，不要向用户提这些词"}, "read", tool_sell_target),
+    ToolSpec("get_sell_target", "持仓", "多因子卖出方案：① 三套情景目标价（保守/基线/激进，各自带目标阶梯、减仓比例、触发条件）② 当前该用的退出策略（接力跟随/退潮防御/逻辑止损/低位均值回归/逢高减/按阶梯，含硬止损、结构止损、移动止盈三条线）③ 因子明细（估值 PE/PB 分位+申万行业比较、财报 ROE/增速、行业与个股周期、题材情绪）④ 市场情绪与个股情绪定位（连板/炸板/板块联动）⑤ **低位价值视图（近一年有没有炒作过、现在是不是低位、深跌是否构成均值回归机会、安全边际）**；股息池另附**自动算出的当前/买入时股息率**（近 12 个月已实施派息÷价格，数据缺失就明说）。**给任何卖出价位或止盈止损建议前必调本工具**，禁止自己拍价位。工具基准价由代码算；确有新财报/基本面证据时可用 adjustments 有据调价（见 9.4），不允许口头改数字", {"code": "股票代码；不传则对全部持仓批量计算", "style": "仅供假设推演的内部风格覆盖：long | mid_long | swing；默认按持仓所属池自动映射，不要向用户提这些词", "adjustments": "可选对象：valuation_bias(-0.10~0.10 估值修正)、theme_bias(-0.08~0.08 题材修正)、stop_tighten(0~0.30 只收紧止损)，必须同时给 reason 与 basis（各≥8字）；越界自动拒绝并留痕"}, "read", tool_sell_target),
     ToolSpec("get_value_position", "分析", "低位价值视图：判断这只票/这个板块**近一年有没有炒作过、有没有大涨过**、现在处在什么位置、是不是「深跌必有反弹」的均值回归机会。给出：炒作史（单日最大涨幅/大涨次数/距最后一次大涨多少天/炒作程度）、相对位置（250日分位/距高点回撤）、深跌与基本面是否被证伪、戴维斯双击条件是否具备、所属板块是否被炒过、大盘位置、环境是否配合、安全边际评估（好股太贵不能碰）。**分析卖出该不该卖、该不该在低位割肉、或判断一只票是不是「久未大涨迟早有一波」时必调**", {"code": "股票代码；不传则对全部持仓批量计算", "window": "可选，观察窗口交易日数，默认 250（约一年），范围 120-250"}, "read", tool_value_position),
     ToolSpec("get_account_status", "持仓", "账户资金全景：持仓市值、可用现金、账户总资产、真实仓位（市值÷总资产）、弹药状态（充足/偏紧/满仓）以及当前是否允许推买入提醒。用户问『我还有多少钱/仓位多少/还有没有弹药/满仓了吗/能不能加仓』时必调", {}, "read", tool_account_status),
     ToolSpec("get_sentiment_policy", "市场", "市场情绪→仓位与现金纪律：把情绪阶段（崩塌/退潮/冰点/修复/主升/亢奋）+情绪温度+大盘250日位置翻译成①目标总仓位区间与目标现金比例②当前该做什么（留现金攒子弹/分批建仓/持有不加/减仓兑现/保命撤退）③建仓节奏与分批笔数④是否允许开仓、是否允许追高⑤不博傻清单（不接最后一棒、不买无基本面支撑的纯题材、不追高、不因感觉下单）⑥实际仓位与目标仓位的差距。**给任何买入或加仓建议前必调本工具**；情绪低迷时不要只喊跌，要讲清楚该留多少现金、什么时候分批建", {}, "read", tool_sentiment_policy),
     ToolSpec("get_sentiment_history", "市场", "市场情绪历史曲线与周期位置：把每日情绪快照加工成①当前温度在历史样本中的分位（今天49%是从冰点起来还是从亢奋掉下来）②当前阶段已持续几个交易日（持续3天的亢奋≠持续3周的退潮）③涨停家数是否较峰值腰斩（退潮最硬的证据）④近期阶段转折点（判断退潮中的反弹还是真反转）⑤周期位置结论（该建仓/该持有/该兑现）。**判断『现在情绪处在什么位置、该不该动手、这个退潮持续多久了』时必调**", {}, "read", tool_sentiment_history),
     ToolSpec("get_industry_valuation", "分析", "行业估值中枢：把这只票的 PE/PB 放回**它自己行业**里比较——①本行业成分股 PE/PB 中位数与截尾均值②本股相对行业中位的溢价/折价③PE/PB 在本行业成分股里的分位（0%=本行业最便宜）④申万官方行业指数口径交叉校验。**用户明确要求：算 PE/PB 必须看行业均位，不能跨行业比较（每个行业商业模式都不一样）**。判断『这只票贵不贵、是低估还是高估』时必调，不要自己拿固定 PE/PB 阈值横跨所有行业", {"code": "股票代码"}, "read", tool_industry_valuation),
+    ToolSpec("get_dividend_yield", "分析", "个股股息率：用近 12 个月已实施派息算当前股息率、买入时股息率与两者比值（≤0.6 对应股息池清仓档）。**用户问『股息率多少/分红有没有缩水/股息池该不该换』时必调本工具，禁止自己拍股息率**。成本与建仓日会从持仓和流水自动补；数据缺失会明说未判定，不静默当 0。12h 缓存（内存+SQLite），分红更新很慢", {"code": "股票代码，如 601318.SH", "price": "可选，现价；不传取最新日线收盘", "cost": "可选，持仓成本；不传从持仓取", "entry_date": "可选，建仓日 YYYY-MM-DD；不传从流水 FIFO 反推", "force": "可选，true 强制跳过缓存重拉"}, "read", tool_dividend_yield),
+    ToolSpec("get_financial_report", "分析", "财报原始数据：①关键指标快照（ROE/营收与净利增速/毛利率/净利率/负债率/经营现金流/EPS，最近 6 期）②按需给利润表/资产负债表/现金流量表（最近 4 期，新浪口径）。**用户问财报、营收利润、现金流、毛利率变化时必调，禁止自己编财务数字**。输出附带季节性警告：Q1/Q3 是累计值，要跟去年同期比", {"code": "股票代码，如 601318.SH", "statements": "可选：income/balance/cash_flow，可传数组；不传给三张表", "periods": "可选，每表最近几期，默认 4", "force": "可选，true 跳过 3 天缓存重拉"}, "read", tool_financial_report),
     ToolSpec("update_account_cash", "持仓", "把用户在本轮对话中明确说出的账户可用资金/本金写入设置（如『我现金还剩 3 万』『现在满仓了没现金』）。**只有用户本轮明确给出金额时才能调用**，禁止自己推断或补零；available_cash=0 表示真的没现金（满仓）", {"available_cash": "账户可用资金（元）；0 = 已满仓无现金", "total_capital": "可选，投入本金（元）"}, "write", tool_update_account_cash),
     ToolSpec("get_trade_history", "持仓", "取个股最近成交明细", {"code": "股票代码", "count": "条数，默认 10"}, "read", tool_trade_history),
     ToolSpec("record_trade", "记账",

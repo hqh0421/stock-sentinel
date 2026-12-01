@@ -157,7 +157,9 @@ class AlertService:
         shares = int(plan.get("suggest_shares") or 0)
         amount = plan.get("suggest_amount")
         try:
-            current_pct_text = f"{float(current_pct):.2f}%"
+            # 个股仓位是「持仓成本 / 本金」口径，和情绪提醒里的「实际仓位
+            # = 市值 / (市值+现金)」不是一回事。不标口径会被读成账户仓位。
+            current_pct_text = f"{float(current_pct):.2f}%（成本口径）"
         except Exception:
             current_pct_text = "-"
         try:
@@ -204,7 +206,9 @@ class AlertService:
         suggestion_reason = str(plan.get("suggestion_reason") or "").strip().lower()
         signal = str(signal or "").strip().lower()
         buy_signals = {"buy", "position_add", "value_add"}
-        sell_signals = {"sell", "take_profit", "stop_loss", "position_reduce"}
+        # time_stop / exit 也是卖出侧：风控信号里塞「账户已满仓，不推买入」
+        # 只会让人以为这条也是买入建议被拦了，实际它本来就在提醒减仓。
+        sell_signals = {"sell", "take_profit", "stop_loss", "position_reduce", "time_stop", "exit"}
         if signal in buy_signals and suggestion == "reduce":
             return ""
         if signal in sell_signals and (
@@ -599,12 +603,15 @@ class AlertService:
         try:
             from . import allocation_service as alloc
 
-            items = self.host.get_favorites_list(include_quotes=True) or []
+            items = self.host.get_favorites_list(include_quotes=True, include_data_only=True) or []
             settings = self.host.get_user_settings() or {}
             holdings, total = alloc.holdings_from_items(items, settings)
             if total <= 0:
                 return {**empty, "reason": "no_total_capital"}
-            allocation = alloc.compute_allocation(holdings, total)
+            # 提醒默认关闭（用户要求暂不推钉钉），但口径仍与四池页/闸门一致：
+            # 现金用用户显式填写的可用资金，不用本金倒推。
+            allocation = alloc.compute_allocation(
+                holdings, total, available_cash=alloc.available_cash_from_settings(settings))
             if not allocation.get("ok"):
                 return {**empty, "reason": "allocation_unavailable"}
             plan = alloc.rebalance_plan(allocation)
@@ -888,7 +895,11 @@ class AlertService:
         # 账户级弹药门控：满仓时整条买入类提醒都不发，不是加一句"不建议买入"
         account = {}
         try:
-            account = self.host.get_account_snapshot(monitor_data) or {}
+            # ⚠️ 不要把 monitor_data 传进来：那是 check_strategy 的返回值，
+            # 没有 shares/cost，快照会把持仓市值算成 0 → 钉钉里"当前实际仓位 0%"，
+            # 与同一时段"账户满仓"的告警自相矛盾。无参调用才读 favorites（真实持仓+行情），
+            # 与前端 /stock/account 和 agent 工具是同一口径。
+            account = self.host.get_account_snapshot() or {}
         except Exception as exc:  # noqa: BLE001
             logger.warning("account_snapshot_failed error=%r", exc)
         buy_blocked = account.get("buy_allowed") is False

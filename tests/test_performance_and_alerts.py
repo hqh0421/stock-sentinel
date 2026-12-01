@@ -107,7 +107,7 @@ class FakeHost:
         self.sent.append({"title": title, "body": body})
         return {"ok": True}
 
-    def get_favorites_list(self, include_quotes=False):
+    def get_favorites_list(self, include_quotes=False, include_data_only=False):
         return [dict(x) for x in self._holdings]
 
     def get_user_settings(self):

@@ -989,15 +989,20 @@ def risk_guard(payload: Dict[str, Any]):
 # 四池配置 / 组合分配 / 建议单（两道确认）
 # ---------------------------------------------------------------------------
 
-def _allocation_holdings() -> tuple[List[Dict[str, Any]], float]:
-    """把自选持仓 + 用户总资金组装成 allocation_service 的输入。
+def _allocation_holdings() -> tuple[List[Dict[str, Any]], float, Optional[float]]:
+    """把自选持仓 + 用户总资金 + 真实现金组装成 allocation_service 的输入。
 
     形状由 allocation_service.holdings_from_items 统一，告警与复盘共用同一份。
+    第三项是用户显式填写的可用现金（0 有效，None 表示未填）——四池占比
+    统一按「市值 + 现金」为分母，不再用本金倒推现金。
     """
-    return allocation_service.holdings_from_items(
-        stock_service.get_favorites_list(include_quotes=True) or [],
-        stock_service.get_user_settings() or {},
+    settings = stock_service.get_user_settings() or {}
+    # ETF 不进策略，但**持仓计价必须包含**（账户快照同口径），
+    # 否则四池市值少一截、现金占比和买入闸门分母全跟着失真。
+    rows, total = allocation_service.holdings_from_items(
+        stock_service.get_favorites_list(include_quotes=True, include_data_only=True) or [], settings,
     )
+    return rows, total, allocation_service.available_cash_from_settings(settings)
 
 
 @router.get("/stock/pools")
@@ -1072,8 +1077,8 @@ def update_pools(payload: Dict[str, Any], request: Request):
     _set_audit_detail(request, changes)
 
     # 保存后立刻用新规则重算，前端一次请求就拿到最新占比
-    holdings, total = _allocation_holdings()
-    allocation = allocation_service.compute_allocation(holdings, total)
+    holdings, total, cash = _allocation_holdings()
+    allocation = allocation_service.compute_allocation(holdings, total, available_cash=cash)
     if allocation.get("ok"):
         allocation["rebalance"] = allocation_service.rebalance_plan(allocation)
     allocation["plain"] = allocation_service.plain_summary(allocation, allocation.get("rebalance"))
@@ -1104,8 +1109,8 @@ def update_risk_switches(payload: Dict[str, Any], request: Request):
 @router.get("/stock/allocation")
 def get_allocation():
     """当前四池实际占比 / 偏离 / 越界项 / 再平衡建议。"""
-    holdings, total = _allocation_holdings()
-    result = allocation_service.compute_allocation(holdings, total)
+    holdings, total, cash = _allocation_holdings()
+    result = allocation_service.compute_allocation(holdings, total, available_cash=cash)
     if result.get("ok"):
         result["rebalance"] = allocation_service.rebalance_plan(result)
     # 说人话的结论与动作：前端只渲染，不在前端重写一套判断
