@@ -2899,7 +2899,10 @@ class StockService:
                 if is_data_only(sec_id):
                     return None
             digits = self._normalize_stock_code(sec_id)['digits']
-            spot = self.get_stock_spot_info(sec_id) if include_quotes else {}
+            # 前端「刷新行情」会传 refresh=true，必须一路带到取价层；
+            # 以前这里漏传，按钮点了仍吃 20s 缓存，盘中最新价和实时行情对不上。
+            spot = (self.get_stock_spot_info(sec_id, force_refresh=force_refresh)
+                    if include_quotes else {})
             price = self._to_float((spot or {}).get('price')) or 0.0
             prev_close = self._to_float((spot or {}).get('prev_close'))
             change_value = self._to_float((spot or {}).get('change'))
