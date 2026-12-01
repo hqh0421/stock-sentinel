@@ -24,7 +24,9 @@ SRC_COMMIT=$(git rev-parse "${1:-HEAD}")
 SRC_SHORT=$(git rev-parse --short "${SRC_COMMIT}")
 REMOTE_URL=$(git remote get-url github)
 MARKER="$REPO_ROOT/.workbuddy/github-synced-head"
-WORKDIR=$(mktemp -d)
+# Git Bash 的默认 mktemp 会返回 Windows 盘符路径（C:\Users\...），
+# tar -C 与 rm -rf 都不认，必须显式用 MSYS 的 /tmp 模板。
+WORKDIR=$(mktemp -d /tmp/monitor-gh-publish.XXXXXX)
 trap 'rm -rf "$WORKDIR"' EXIT
 
 # ---- 1. 检查 GitHub 是否有未回流的提交 ----
