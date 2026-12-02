@@ -975,6 +975,20 @@ class StockService:
             logger.warning("source_cooldown source=%s cooldown=%ss reason=%s",
                            name, cooldown_sec, str(reason)[:140])
 
+    def _note_no_quote_failure(self, name: str, reason: Any,
+                               cooldown_sec: float = 300.0, threshold: int = 2) -> None:
+        """无有效报价只在盘中算源异常。
+
+        盘前/午休/盘后快照返回 price=0 是正常现象，不能让整个源冷却 300 秒，
+        否则会误伤开盘后的第一批取价。网络/鉴权异常仍走 `_note_source_failure`。
+        """
+        if not is_trading_now():
+            logger.debug("source_failure_ignored_outside_trading source=%s reason=%s",
+                         name, str(reason)[:140])
+            return
+        self._note_source_failure(name, cooldown_sec=cooldown_sec,
+                                  threshold=threshold, reason=reason)
+
     def _note_source_success(self, name: str) -> None:
         self._source_health.pop(name, None)
 
@@ -1178,8 +1192,10 @@ class StockService:
             if not isinstance(quote, dict) or not price or price <= 0:
                 # 池未暖机时返回空属正常降级；池就绪还拿不到，记一次失败
                 if getattr(tool, 'is_ready', lambda: False)():
-                    self._note_source_failure('amazingdata', cooldown_sec=300, threshold=2,
-                                              reason=f'pool ready but no valid quote for {digits}')
+                    self._note_no_quote_failure(
+                        'amazingdata',
+                        f'pool ready but no valid quote for {digits}',
+                    )
                 return {}
             if not quote.get('name'):
                 quote['name'] = self._get_cached_stock_name(digits) or digits
@@ -1217,8 +1233,7 @@ class StockService:
             # AD 无数据时交由上层继续兜底；池已就绪还拿不到 → 记一次失败（如被互踢/服务端异常）
             try:
                 if getattr(tool, 'is_ready', lambda: False)():
-                    self._note_source_failure('amazingdata', cooldown_sec=300, threshold=2,
-                                              reason='pool ready but batch empty')
+                    self._note_no_quote_failure('amazingdata', 'pool ready but batch empty')
             except Exception:
                 pass
             return []
@@ -1241,9 +1256,8 @@ class StockService:
         if valid > 0:
             self._note_source_success('amazingdata')
         elif getattr(tool, 'is_ready', lambda: False)():
-            # 池就绪但整批都没有有效价（如开盘前快照为空）→ 记失败，让链路走腾讯等兜底
-            self._note_source_failure('amazingdata', cooldown_sec=300, threshold=2,
-                                      reason='pool ready but no valid price in batch')
+            # 池就绪但整批都没有有效价：盘中记失败走兜底，盘前/盘后属正常空快照
+            self._note_no_quote_failure('amazingdata', 'pool ready but no valid price in batch')
             return []
         return out
 
