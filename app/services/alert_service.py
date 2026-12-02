@@ -298,6 +298,34 @@ class AlertService:
         code = item.get("secID") or item.get("code") or "-"
         return f"pct_change_{direction}:{code}:{level}"
 
+    @staticmethod
+    def _normalize_stock_rules(value: Any) -> List[Dict[str, Any]]:
+        """按标的规则：只保留可回读、可执行的最小字段集合。"""
+        if not isinstance(value, list):
+            return []
+        allowed = {"price_above", "price_below", "pct_change_up", "pct_change_down"}
+        out: List[Dict[str, Any]] = []
+        for row in value:
+            if not isinstance(row, dict):
+                continue
+            code = str(row.get("code") or "").strip()
+            condition = str(row.get("condition") or "").strip()
+            try:
+                threshold = float(row.get("threshold"))
+            except (TypeError, ValueError):
+                continue
+            if not code or condition not in allowed or threshold != threshold:
+                continue
+            if condition.startswith("price_") and threshold <= 0:
+                continue
+            out.append({
+                "code": code,
+                "condition": condition,
+                "threshold": round(threshold, 4),
+                "note": str(row.get("note") or "").strip()[:200],
+            })
+        return out
+
     def get_alert_rules(self) -> Dict[str, Any]:
         defaults = {
             "dingtalk": {
@@ -315,7 +343,8 @@ class AlertService:
                         "gap_threshold": 0.05,
                     },
                 },
-            }
+            },
+            "stock_rules": [],
         }
         data = self.host.load_alert_rules_raw(defaults)
         if not isinstance(data, dict):
@@ -326,6 +355,7 @@ class AlertService:
             **defaults["dingtalk"]["rules"],
             **(data.get("dingtalk", {}).get("rules", {}) if isinstance(data.get("dingtalk", {}).get("rules", {}), dict) else {}),
         }
+        merged["stock_rules"] = self._normalize_stock_rules(data.get("stock_rules"))
         return merged
 
     def save_alert_rules(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -375,7 +405,8 @@ class AlertService:
                         ),
                     },
                 },
-            }
+            },
+            "stock_rules": self._normalize_stock_rules(payload.get("stock_rules")),
         }
         self.host.save_alert_rules_raw(merged)
         return merged

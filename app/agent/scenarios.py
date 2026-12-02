@@ -41,6 +41,8 @@ SCENARIOS = {
             "get_financial_report",
             "get_lhb", "get_hot_rank", "get_prev_limit_up",
             "get_stock_capital",
+            "get_alert_rules", "run_monitor", "set_alert_rule", "add_favorite", "remove_favorite",
+            "get_portfolio_performance", "get_event_risk", "get_sector_strength",
         ],
     },
     "sell": {
@@ -63,6 +65,7 @@ SCENARIOS = {
             "get_allocation_advice", "suggest_pool_classification", "get_dividend_yield",
             "get_financial_report",
             "get_stock_capital",
+            "get_event_risk", "get_portfolio_performance",
         ],
     },
     "review": {
@@ -94,7 +97,8 @@ SCENARIOS = {
             "get_allocation_advice", "suggest_pool_classification",
             "get_lhb", "get_hot_rank", "get_prev_limit_up",
             "get_stock_capital",
-            "get_alert_rules",
+            "get_alert_rules", "run_monitor",
+            "get_portfolio_performance", "get_event_risk", "get_sector_strength",
         ],
     },
     "doctor": {
@@ -125,6 +129,7 @@ SCENARIOS = {
             "get_allocation_advice", "suggest_pool_classification", "get_dividend_yield",
             "get_financial_report",
             "run_monitor",
+            "get_portfolio_performance", "get_event_risk",
         ],
     },
     "eval": EVAL_SCENARIO,

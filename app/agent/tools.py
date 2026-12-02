@@ -31,7 +31,10 @@ from ..core.trading_time import market_clock, trading_status
 from ..evaluation.tools import build_eval_tool_specs
 from ..db import store as db_store
 from ..services.backtest_service import backtest_service
+from ..services.event_risk_service import event_risk_service
 from ..services.lhb_service import lhb_service
+from ..services.performance_service import performance_service
+from ..services.sector_strength_service import sector_strength_service
 from ..services.sell_target_service import build_sell_plan, normalize_style
 from ..services.stock_service import stock_service
 from ..services.strategy_service import StrategyService
@@ -1901,6 +1904,133 @@ def tool_alert_rules(args: Dict[str, Any]) -> Dict[str, Any]:
     return _ok(f"预警规则字段：{'、'.join(keys)}；内容 {str(rules)[:600]}", rules, "SQLite（alert_rules 表）")
 
 
+def _agent_secid(code: Any) -> Optional[str]:
+    try:
+        norm = stock_service._normalize_stock_code(str(code or "").strip())
+    except Exception:  # noqa: BLE001
+        return None
+    digits = str(norm.get("digits") or "").strip()
+    market = str(norm.get("market") or "").strip().upper()
+    return f"{digits}.{market}" if digits and market else None
+
+
+def tool_set_alert_rule(args: Dict[str, Any]) -> Dict[str, Any]:
+    """按用户口述写入一条按标的预警规则，并回读确认。"""
+    secid = _agent_secid(args.get("code"))
+    if not secid:
+        return _err("需要可唯一识别的 code：股票代码或名称", "set_alert_rule")
+    condition = str(args.get("condition") or "").strip()
+    allowed = {"price_above": "价格高于", "price_below": "价格低于",
+               "pct_change_up": "涨幅达到", "pct_change_down": "跌幅达到"}
+    if condition not in allowed:
+        return _err("condition 只能是 price_above / price_below / pct_change_up / pct_change_down", "set_alert_rule")
+    threshold = _f(args.get("threshold"))
+    if threshold is None or threshold == 0:
+        return _err("需要有效 threshold（数字，不能为 0）", "set_alert_rule")
+    if condition.startswith("price_") and threshold < 0:
+        return _err("价格阈值必须大于 0", "set_alert_rule")
+    note = str(args.get("note") or "").strip()
+
+    rules = stock_service.get_alert_rules() or {}
+    stock_rules = list(rules.get("stock_rules") or [])
+    stock_rules = [r for r in stock_rules
+                   if not (isinstance(r, dict) and r.get("code") == secid and r.get("condition") == condition)]
+    stock_rules.append({"code": secid, "condition": condition,
+                        "threshold": round(threshold, 4), "note": note})
+    payload = dict(rules)
+    payload["stock_rules"] = stock_rules
+    stock_service.save_alert_rules(payload)
+    persisted = stock_service.get_alert_rules() or {}
+    reread = [r for r in (persisted.get("stock_rules") or [])
+              if isinstance(r, dict) and r.get("code") == secid and r.get("condition") == condition]
+    if not reread:
+        return _err("规则已提交但回读失败，不能确认写入成功", "set_alert_rule")
+    return _ok(
+        f"已设置并回读确认：{secid} {allowed[condition]} {threshold}。"
+        + (f"备注：{note}。" if note else ""),
+        {"rule": reread[0], "stock_rules": persisted.get("stock_rules") or []},
+        "SQLite（alert_rules 表）",
+    )
+
+
+def tool_add_favorite(args: Dict[str, Any]) -> Dict[str, Any]:
+    secid = _agent_secid(args.get("code"))
+    if not secid:
+        return _err("需要可唯一识别的 code：股票代码或名称", "add_favorite")
+    before = stock_service.is_favorite(secid)
+    note = str(args.get("note") or "").strip()[:200]
+    if not before:
+        stock_service.add_favorite(secid, shares=0, cost=0.0, note=note)
+    items = stock_service.get_favorites_list(force_refresh=False, include_quotes=False) or []
+    found = [x for x in items if str(x.get("secID") or "").upper() == secid.upper()]
+    if not found:
+        return _err("自选写入后回读失败，不能确认新增成功", "add_favorite")
+    action = "已在自选中，未重复新增" if before else "已加入自选"
+    return _ok(f"{action}：{secid}（持股数 0，成本 0，不会顺手建仓）。",
+               {"secID": secid, "item": found[0], "added": not before},
+               "SQLite（favorites 表）")
+
+
+def tool_remove_favorite(args: Dict[str, Any]) -> Dict[str, Any]:
+    secid = _agent_secid(args.get("code"))
+    if not secid:
+        return _err("需要可唯一识别的 code：股票代码或名称", "remove_favorite")
+    if not stock_service.is_favorite(secid):
+        return _err(f"{secid} 不在自选中，未执行删除", "remove_favorite")
+    stock_service.remove_favorite(secid)
+    still = stock_service.is_favorite(secid)
+    if still:
+        return _err("自选删除后回读仍存在，不能确认删除成功", "remove_favorite")
+    return _ok(f"已从自选移除：{secid}。", {"secID": secid, "removed": True},
+               "SQLite（favorites 表）")
+
+
+def tool_portfolio_performance(args: Dict[str, Any]) -> Dict[str, Any]:
+    days = int(_f(args.get("days")) or 180)
+    benchmark = str(args.get("benchmark") or "").strip() or None
+    kwargs: Dict[str, Any] = {"days": days}
+    if benchmark:
+        kwargs["benchmark"] = benchmark
+    result = performance_service.analyze(**kwargs) or {}
+    if not result.get("ok", True):
+        return _err(str(result.get("error") or "组合绩效数据不可用"), "performance")
+    summary = result.get("summary") or {}
+    rng = result.get("range") or {}
+    bench = result.get("benchmark") or {}
+    lines = [
+        f"组合绩效（{rng.get('start') or '-'} 至 {rng.get('end') or '-'}，{rng.get('days') or days} 天）：",
+        f"- 区间收益：{_pct(summary.get('total_return_pct'))}%",
+        f"- 资金加权收益 XIRR：{_pct(summary.get('xirr_pct'))}%",
+        f"- 最大回撤：{_pct(summary.get('max_drawdown_pct'))}%",
+        f"- 基准差：{_pct(summary.get('excess_pct'))}%" if bench.get("available") else "- 基准差：不可用",
+    ]
+    warnings = result.get("warnings") or []
+    if warnings:
+        lines.append("- 口径提示：" + "；".join(str(w) for w in warnings[:2]))
+    data = {"range": rng, "summary": summary, "benchmark": bench, "warnings": warnings}
+    return _ok("\n".join(lines), data, "组合绩效事实")
+
+
+def tool_event_risk(args: Dict[str, Any]) -> Dict[str, Any]:
+    secid = _agent_secid(args.get("code"))
+    if not secid:
+        return _err("需要可唯一识别的 code：股票代码或名称", "get_event_risk")
+    result = event_risk_service.get_event_risk(code=secid)
+    if not result.get("ok", True):
+        return _err(str(result.get("reason") or "事件风险数据不可用"), "event_risk")
+    data = {k: result.get(k) for k in ("code", "as_of", "release", "forecast", "unavailable", "notes")}
+    return _ok(str(result.get("summary") or ""), data, "事件风险摘要")
+
+
+def tool_sector_strength(args: Dict[str, Any]) -> Dict[str, Any]:
+    limit = int(_f(args.get("limit")) or 5)
+    result = sector_strength_service.get_sector_strength(limit=limit)
+    if not result.get("ok", True):
+        return _err(str(result.get("reason") or "板块数据不可用"), "sector_strength")
+    data = {k: result.get(k) for k in ("industry_top", "concept_top", "flow_top", "unavailable", "notes")}
+    return _ok(str(result.get("summary") or ""), data, "板块强度摘要")
+
+
 def tool_strategies(args: Dict[str, Any]) -> Dict[str, Any]:
     rows = stock_service.list_strategies() or []
     if not rows:
@@ -2283,6 +2413,12 @@ TOOL_SPECS: List[ToolSpec] = [
     # 监控
     ToolSpec("run_monitor", "监控", "执行一次监控扫描，返回命中的信号。非交易时段会返回空，这是预期行为", {}, "read", tool_monitor),
     ToolSpec("get_alert_rules", "监控", "读取预警规则配置", {}, "read", tool_alert_rules),
+    ToolSpec("set_alert_rule", "监控", "按用户口述写入一条按标的预警规则，并立即回读确认。用户说『跌破/涨到/涨幅达到/跌幅达到 X 提醒我』时用；缺代码、缺阈值或标的歧义必须拒绝，写入后必须复述条件与阈值", {"code": "股票代码或可识别名称", "condition": "price_above / price_below / pct_change_up / pct_change_down", "threshold": "触发阈值（数字）", "note": "可选备注"}, "write", tool_set_alert_rule),
+    ToolSpec("add_favorite", "自选", "把股票加入自选，持股数与成本默认 0，不顺手建仓。用户说『把 XX 加自选』时用；重复新增不产生第二条，回答中说明已存在", {"code": "股票代码或可识别名称", "note": "可选备注"}, "write", tool_add_favorite),
+    ToolSpec("remove_favorite", "自选", "从自选中移除股票。用户说『删掉/移除 XX 自选』时用；删除前确认存在，不存在时拒绝", {"code": "股票代码或可识别名称"}, "write", tool_remove_favorite),
+    ToolSpec("get_portfolio_performance", "记账", "组合绩效摘要：区间收益、资金加权收益 XIRR、最大回撤、基准差。用户问『今年赚了多少/跑赢大盘没/回撤多少』时必调；不要只回答胜率或笔数。数据不足时明说，不用估算替代", {"days": "可选，统计天数，默认 180", "benchmark": "可选，基准代码"}, "read", tool_portfolio_performance),
+    ToolSpec("get_event_risk", "分析", "事件风险摘要：未来 30 天解禁与最近业绩预告。用户问『有什么事件风险/解禁/业绩预告』时用；只陈述事实，不说『无风险』，不给买卖建议", {"code": "股票代码或可识别名称"}, "read", tool_event_risk),
+    ToolSpec("get_sector_strength", "分析", "板块强度摘要：行业/概念涨幅榜与行业资金净流入榜。用户问『哪个板块在发酵/资金往哪走』时用；涨幅与资金榜不一致时同时呈现，不给『买哪个板块』结论", {"limit": "可选，每榜条数，默认 5"}, "read", tool_sector_strength),
     # 策略
     ToolSpec("list_strategies", "策略", "列出所有已保存的表达式因子（回测策略）：名称、说明、入场/出场表达式、基准、回测参数与最近一次回测指标。agent 想『用某个因子』前先调它取名称", {}, "read", tool_strategies),
     ToolSpec("run_factor_backtest", "策略", "用已保存的表达式因子（回测策略）对个股做历史回测，返回收益/年化/回撤/夏普/胜率/基准对比。用户说『用我保存的某某因子回测一下 600519』『拿金叉因子在平安上跑一遍』时必调，不要再让用户口头复述表达式", {"factor_name": "已保存因子名称（先 list_strategies 取名称）", "code": "股票代码", "start_date": "可选，开始日期 YYYY-MM-DD", "end_date": "可选，结束日期 YYYY-MM-DD"}, "read", tool_run_factor_backtest),
@@ -2297,15 +2433,15 @@ TOOL_SPECS: List[ToolSpec] = [
 TOOL_MAP: Dict[str, ToolSpec] = {spec.name: spec for spec in TOOL_SPECS}
 
 # 允许 Agent 直接执行的写工具。
-# 只放"用户在对话里报一个数、写错也能一句话改回来"的账户类字段，
-# 其余写工具（改策略、改提醒规则等）仍然要求用户显式确认。
-# record_trade / sync_position 进白名单的理由：用户口述成交就是要系统自己落账，
-# 每笔都要二次确认会让"对话即记账"变成"对话即填表"。它们只动持仓/现金，
-# 且流水留痕（config/trade_log.json）可追溯、可反向修正。
-# sync_trade_ledger 进白名单的理由：它就是「把账本搬过来」，数据源是只读的账本接口，
-# 写入是幂等全量替换（不会翻倍、不会凭空造出成交），且四个池分类原样保留。
-# 真正的风险动作（下单）根本不存在——这个 MCP 只有读接口。
-_AUTO_WRITE_TOOLS = {"update_account_cash", "record_trade", "sync_position", "sync_trade_ledger"}
+# 只放"用户口述即授权、写错也能一句话改回来"的用户态配置：
+# 账户资金、成交、持仓、账本同步；以及本轮新增的预警规则、自选增删。
+# 理由与 record_trade 一致：每笔都要二次确认会让"对话即操作"变成"对话即填表"。
+# 硬边界：写后必须回读复述；真正的风险动作（下单）不存在。
+# sync_trade_ledger 进白名单的理由：它就是「把账本搬过来」，幂等全量替换。
+_AUTO_WRITE_TOOLS = {
+    "update_account_cash", "record_trade", "sync_position", "sync_trade_ledger",
+    "set_alert_rule", "add_favorite", "remove_favorite",
+}
 
 
 def get_tool(name: str) -> Optional[ToolSpec]:
