@@ -1,131 +1,173 @@
-# Stock Sentinel · A 股监控
+# Stock Sentinel
 
-**简体中文** · [English](README.en.md)
+**English** | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/hqh0421/stock-sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/hqh0421/stock-sentinel/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11-blue.svg)](docker/Dockerfile.local)
 
-自托管的 A 股监控与决策支持系统：行情监控、策略回测、交易记账、绩效复盘，
-以及一个基于 ReAct 模式的 AI 分析 Agent。本地 / 私有服务器运行，业务数据本地持久化；启用外部模型、行情源或消息推送时，按配置与对应服务交互。
+A self-hosted A-share monitoring and decision-support workspace: market monitoring,
+strategy backtesting, a trade journal, performance review, and a ReAct-based AI
+analysis agent. Run it locally or on a private server and persist business data locally;
+configured external models, market-data services and notification channels communicate
+with their respective services.
 
-> 仅供学习与研究，不构成任何投资建议。
+> For learning and research only. Not investment advice.
 
-![总览看板](screenshots/dashboard.png)
+![Dashboard](screenshots/dashboard.png)
 
-> 以下截图均为脱敏示例，不含任何真实持仓、自选、账户或密钥信息。
+> The screenshots are sanitized examples of the current UI, which is shown in Chinese.
+> They contain no real holdings, watchlists, accounts or secrets.
 
-## 5 分钟体验
+## Try it in five minutes
 
-1. 到 [Releases](https://github.com/hqh0421/stock-sentinel/releases) 下载
-   `stock-sentinel-portable-win64-*.zip`，解压后双击 `start_portable.bat`（无需 Python / Docker）。
-2. 首次运行会把随机登录口令打印在窗口里，用记事本打开解压目录的 `.env` 可修改。
-3. 浏览器打开 `http://localhost:8888/`，登录后进「总览看板」即可看到自选行情；
-   在「自选股」加一只你关注的 A 股代码（如 `600519.SH`）。
-4. 进「四池配置」给持仓选池——系统会把你自己定的仓位规则变成**交易记账的纪律闸门**。
-5. 想让 AI 帮你复盘，先在「系统设置」填入自己的 LLM API Key（或用环境变量），
-   再到「分析顾问」提问。配置与账本在本机保存；使用外部模型前请确认发送范围与保密要求。
+1. Download `stock-sentinel-portable-win64-*.zip` from [Releases](https://github.com/hqh0421/stock-sentinel/releases).
+   Extract it and double-click `start_portable.bat`; no Python or Docker installation is required.
+2. On the first run, a random login password is displayed in the console. Open the
+   extracted directory's `.env` file with a text editor if you want to change it.
+3. Open `http://localhost:8888/`, sign in, and view the overview dashboard. Add
+   an A-share symbol such as `600519.SH` under Watchlist.
+4. Configure the four allocation pools for your holdings. Your own position rules
+   become a discipline gate on local trade journaling.
+5. To review trades with AI, set your own LLM API key in System Settings or supply it
+   through an environment variable, then ask questions in Analysis Advisor. The
+   configuration and journal persist locally; verify the data scope and confidentiality
+   requirements before using an external model.
 
-完整能力见下节；更多截图：[自选股](screenshots/watchlist.png) ·
-[四池配置](screenshots/pools.png) · [策略因子库](screenshots/factors.png) ·
-[Agent 编排](screenshots/agent.png) · [分析顾问](screenshots/advisor.png) ·
-[系统设置](screenshots/settings.png) · [工具箱](screenshots/toolbox.png)。
+See the feature list below. More screenshots: [Watchlist](screenshots/watchlist.png) ·
+[Four-pool allocation](screenshots/pools.png) · [Strategy factors](screenshots/factors.png) ·
+[Agent orchestration](screenshots/agent.png) · [Analysis advisor](screenshots/advisor.png) ·
+[Settings](screenshots/settings.png) · [Toolbox](screenshots/toolbox.png).
 
-## 功能特性
+## Features
 
-- **实时行情**：多数据源自动降级（腾讯 → 雪球 → 东方财富 → AkShare 快照 → 可选的星耀数智兜底），带熔断与健康度展示
-- **自选股管理**：分组、备注、实时行情表、分时迷你图、个股详情抽屉（K 线 / 指标 / 持仓 / 策略信号）
-- **监控与通知**：服务端调度器按交易时段巡检（关掉浏览器也会推送）；钉钉、飞书、企业微信、邮件多渠道可选（默认全关，按需启用）；信号可经 AI 复核后推送
-- **策略与回测**：表达式策略（AST 白名单安全求值）、因子有效性检验（IC/ICIR、分层回测、样本外 walk-forward）、次日开盘撮合回测（含费率/滑点/复利净值）、组合风控（区间位置 / 波动率目标 / 回撤护栏 / 集中度）
-- **交易记账**：逐笔记账（买入摊薄成本、卖出回收成交额）、已实现盈亏汇总、绩效复盘（净值曲线 / 最大回撤 / 夏普 / 胜率 / 沪深300 超额）
-- **AI Agent**：轻量 ReAct 层，30+ 语义工具转调现有服务，6 个场景（分析顾问 / 信号复核 / 盘后复盘 / 卖出决策 / 策略诊断 / 持仓风险），SSE 流式输出工具调用轨迹；买入/卖出类结论强制先取证再下结论
-- **多用户**：账号隔离的自选 / 持仓 / 流水 / 设置 / 策略（SQLite），登录防爆破（全局失败计数 + 指数退避）
-- **运维**：数据库每日热备与一键恢复、告警历史、操作审计、数据源熔断告警
+- **Live quotes:** automatic fallback from Tencent to Xueqiu, Eastmoney, AkShare
+  snapshots, and optional AmazingData, with circuit breaking and service-health indicators.
+- **Watchlist management:** groups, notes, live quote tables, intraday mini-charts,
+  and a stock-details drawer with candles, indicators, holdings and strategy signals.
+- **Monitoring and notifications:** server-side scheduling during trading sessions;
+  notifications work with the browser closed. DingTalk, Feishu, WeCom and email
+  are optional and disabled by default. AI review can be applied before sending signals.
+- **Strategies and backtesting:** AST-allowlisted expressions; factor analysis
+  (IC/ICIR, stratified backtests and out-of-sample walk-forward testing);
+  next-day open matching with fees, slippage and compounding; portfolio risk
+  controls for range position, target volatility, drawdown and concentration.
+- **Trade journal:** individual transactions (average-cost adjustment on buys,
+  proceeds on sells), realized P&L summaries, equity curves, maximum drawdown,
+  Sharpe ratio, win rate and excess return relative to the CSI 300.
+- **AI agent:** lightweight ReAct orchestration with 30+ semantic tools over existing
+  services, six scenarios (analysis advisor, signal review, post-market review,
+  sell-decision review, strategy diagnosis and portfolio risk), and streaming
+  SSE tool-call traces. Buy/sell analysis requires evidence before conclusions.
+- **Multi-user:** isolated watchlists, holdings, transactions, settings and strategies
+  in SQLite; global failed-login counters and exponential backoff.
+- **Operations:** daily hot backups and one-click restore, alert history, operation
+  audit and alerts for data-source circuit breakers.
 
-## 架构一览
+## Architecture
 
-![Stock Sentinel 架构图](docs/images/architecture.zh-CN.svg)
+![Stock Sentinel architecture](docs/images/architecture.en.svg)
 
 ```text
 app/
-  main.py                    # FastAPI 入口与中间件门禁
-  routers/                   # API 路由（stock / company / auth / agent / ...）
-  services/                  # 业务服务（行情聚合、回测、记账、监控调度、风控 ...）
-  agent/                     # ReAct 运行时、场景提示词、工具注册表
-  core/                      # 决策规则单一事实源、表达式安全求值、鉴权
-  tools/                     # 可复用 CLI 工具脚本（行情 / 监控 / 自选）
-frontend/                    # 单页看板（原生 JS，无构建步骤）
-config/                      # *.example.json 模板 + 运行时生成/挂载的配置
-docker/                      # Dockerfile 与 compose（本地运行）
-tests/                       # unittest 用例（标准库，无额外测试依赖）
+  main.py                    # FastAPI entry point and middleware gates
+  routers/                   # APIs (stock / company / auth / agent / ...)
+  services/                  # Quotes, backtesting, journals, monitoring, risk control
+  agent/                     # ReAct runtime, scenario prompts and tool registry
+  core/                      # Rule source of truth, safe expression evaluation, auth
+  tools/                     # Reusable CLI tooling for quotes, monitoring, watchlists
+frontend/                    # Vanilla JavaScript dashboard, no build step
+config/                      # *.example.json templates and runtime configuration
+docker/                      # Dockerfiles and local Compose deployment
+tests/                       # Standard-library unittest tests
 ```
 
-后端 FastAPI + SQLite；前端原生 JS 单页；全部数据（行情缓存、用户态、告警历史）落在本地 `config/` 与 SQLite，可整目录备份。
+The backend uses FastAPI and SQLite; the frontend is a vanilla JavaScript single-page
+dashboard. Market-data caches, per-user data and alert history persist in local
+`config/` and SQLite storage; the directory can be backed up.
 
-## 快速开始
+## Quick start
 
-### Windows 免安装绿色版（推荐给普通用户）
+### Windows portable edition (recommended for general users)
 
-到 [Releases](https://github.com/hqh0421/stock-sentinel/releases) 下载
-`stock-sentinel-portable-win64-*.zip`，解压后双击 **`start_portable.bat`**：
+Download `stock-sentinel-portable-win64-*.zip` from [Releases](https://github.com/hqh0421/stock-sentinel/releases),
+extract and double-click **`start_portable.bat`**.
 
-- 内嵌 Python 运行时，**不需要**安装 Python 或 Docker
-- 首次运行自动生成 `.env`（含随机登录口令，可用记事本改）
-- 服务就绪后自动打开浏览器 `http://localhost:8888/`；关闭窗口即停止服务
-- 全部数据（SQLite、配置、日志）都在解压目录内，搬走目录即完成备份
+- Includes a Python runtime; no separate Python or Docker installation is required.
+- The first run generates `.env` with a random login password that can be edited.
+- The browser opens `http://localhost:8888/` automatically when ready. Closing
+  the console stops the application.
+- SQLite, configuration and logs stay in the extracted directory. Back up the whole directory.
 
-### Docker（服务器 / 长期运行推荐）
+### Docker (recommended for servers or long-running instances)
 
 ```bash
-# 仓库根目录放一份 .env（至少一行 APP_PASSWORD=你的口令），然后：
+# Create a .env in the repository root with at least APP_PASSWORD=<your password>.
 docker compose -f docker/docker-compose.local.yml up -d --build
 ```
 
-访问 `http://localhost:8888/`，用 `APP_PASSWORD` 登录。
+Open `http://localhost:8888/` and sign in using `APP_PASSWORD`.
 
-### 直接运行（Windows + uv）
+### Run directly (Windows + uv)
 
 ```bat
-start.bat                    # 默认 127.0.0.1:8888，可传参 HOST PORT
+start.bat                    REM Defaults to 127.0.0.1:8888; accepts HOST PORT
 ```
 
-### 配置
+### Configuration
 
-- `cp config/models.example.json config/models.json` 后填入你的 LLM API Key（OpenAI 兼容接口即可，模型名可换）
-- 环境变量优先级最高且不会被写回磁盘：
-  `MONITOR_STOCK_LLM_API_KEY` / `MONITOR_STOCK_DINGTALK_WEBHOOK_URL` / `MONITOR_STOCK_DINGTALK_SECRET` / `MONITOR_STOCK_XUEQIU_COOKIE` 等，见 `.env.example`
-- 用户态数据存 SQLite `config/app.db`，首个注册用户为管理员；推荐用 CLI 建号：
+- Copy `config/models.example.json` to `config/models.json`, then configure your own
+  LLM API key (OpenAI-compatible interface; configurable model name).
+- Environment variables have highest precedence and are not written back to disk:
+  `MONITOR_STOCK_LLM_API_KEY`, `MONITOR_STOCK_DINGTALK_WEBHOOK_URL`,
+  `MONITOR_STOCK_DINGTALK_SECRET`, `MONITOR_STOCK_XUEQIU_COOKIE`, and others
+  documented in `.env.example`.
+- User data persists in SQLite `config/app.db`. The first registered user is an
+  administrator. The recommended user-creation CLI is:
 
 ```bash
 python -m app.tools.cli.create_user alice
 ```
 
-### 关于星耀数智（AmazingData）SDK
+### Optional AmazingData SDK
 
-`app/services/sources/amazingdata_source.py` 是星耀数智官方 SDK 的可选适配器。
-该 SDK 为商业授权、不在公共 PyPI，**本仓库不附带其 wheel**。当前 `docker/Dockerfile.local` 不安装私有 SDK；行情链路会自动降级到腾讯 → 雪球 → 东财 → AkShare 兜底（SDK 延迟加载，未安装时不影响其它数据源）。
+`app/services/sources/amazingdata_source.py` is an optional adapter for the
+commercially licensed AmazingData SDK. The SDK is not available on public PyPI
+and **its wheels are not distributed by this repository**. The current
+`docker/Dockerfile.local` does not install the private SDK. The market-data chain
+falls back to Tencent → Xueqiu → Eastmoney → AkShare; deferred SDK imports mean
+its absence does not prevent other sources from working.
 
-## 开发与测试
+## Development and testing
 
 ```bash
-python -m compileall -q app scripts tests          # 编译检查
-for f in tests/test_*.py; do python -m unittest "tests.$(basename "$f" .py)"; done  # 逐模块单测
-python scripts/verify_startup.py                   # 完整应用启动冒烟（隔离临时库）
-python scripts/harden_secrets.py                   # 密钥泄露只读自检
+python -m compileall -q app scripts tests
+for f in tests/test_*.py; do python -m unittest "tests.$(basename "$f" .py)"; done
+python scripts/verify_startup.py             # Isolated application startup smoke test
+python scripts/harden_secrets.py             # Read-only secret-leak self-check
 ```
 
-测试在包导入阶段即把数据库路径重定向到临时目录，隔离是框架级的，不依赖人肉约定。
-单测按模块逐个跑（而非一次 discover），避开已知的跨模块状态泄漏；CI 也是这么跑的。
-贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题见 [SECURITY.md](SECURITY.md)。
+Tests redirect the database path to a temporary directory at package-import time,
+providing framework-level isolation. Run unit tests per module rather than one
+discovery pass to avoid known cross-module state leakage; CI uses the same approach.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
-## 安全说明
+## Security and research boundaries
 
-- 登录口令来自环境变量 `APP_PASSWORD`；会话为 HMAC 签名 Cookie，改口令即吊销全部旧会话
-- 登录失败全局计数 + 指数退避（5 次后 429），口令校验在线程池执行
-- 敏感配置（模型 Key、钉钉 Webhook、雪球 Cookie）建议全部走环境变量；`scripts/harden_secrets.py` 可只读自检仓库中是否有密钥残留
-- 默认纯 HTTP，对外暴露请自行加反向代理 + HTTPS，限制访问权限；Docker Compose 默认发布 8888 端口。
-- 交易记账及纪律规则是本地决策支持，不等同于券商端委托拦截或自动下单。交易数据、行情可用性及回测结果存在限制，第三方数据须遵守相应授权与留存条款；AI 结论需人工核验。
+- The password comes from the `APP_PASSWORD` environment variable; sessions are
+  HMAC-signed cookies. Changing the password invalidates previous sessions.
+- Global failed-login counters and exponential backoff (HTTP 429 after five
+  failures); password validation runs in a thread pool.
+- Prefer environment variables for sensitive configuration (model keys, DingTalk
+  webhooks, Xueqiu cookies). `scripts/harden_secrets.py` performs a read-only
+  repository self-check without printing secrets.
+- The default service is HTTP. If exposing it, use a reverse proxy with HTTPS,
+  restrict access, and note that the Docker Compose configuration publishes port 8888.
+- The journal's discipline gate is local decision support, not brokerage-side order
+  blocking or automated trading. Data completeness, market-feed availability, and
+  backtest results are limited. Respect third-party data authorization and retention
+  terms and review AI-generated conclusions with a human.
 
-## 许可
+## License
 
 [MIT](LICENSE)
