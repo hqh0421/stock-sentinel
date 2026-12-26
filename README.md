@@ -1,11 +1,13 @@
-# Stock Sentinel
+# Stock Sentinel · A 股监控
+
+**简体中文** · [English](README.en.md)
 
 [![CI](https://github.com/hqh0421/stock-sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/hqh0421/stock-sentinel/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11-blue.svg)](docker/Dockerfile.local)
 
 自托管的 A 股监控与决策支持系统：行情监控、策略回测、交易记账、绩效复盘，
-以及一个基于 ReAct 模式的 AI 分析 Agent。本地 / 私有服务器运行，数据完全自持。
+以及一个基于 ReAct 模式的 AI 分析 Agent。本地 / 私有服务器运行，业务数据本地持久化；启用外部模型、行情源或消息推送时，按配置与对应服务交互。
 
 > 仅供学习与研究，不构成任何投资建议。
 
@@ -20,9 +22,9 @@
 2. 首次运行会把随机登录口令打印在窗口里，用记事本打开解压目录的 `.env` 可修改。
 3. 浏览器打开 `http://localhost:8888/`，登录后进「总览看板」即可看到自选行情；
    在「自选股」加一只你关注的 A 股代码（如 `600519.SH`）。
-4. 进「四池配置」给持仓选池——系统会把你自己定的仓位规则变成**买不进去的闸门**。
+4. 进「四池配置」给持仓选池——系统会把你自己定的仓位规则变成**交易记账的纪律闸门**。
 5. 想让 AI 帮你复盘，先在「系统设置」填入自己的 LLM API Key（或用环境变量），
-   再到「分析顾问」提问。所有数据只在你本机。
+   再到「分析顾问」提问。配置与账本在本机保存；使用外部模型前请确认发送范围与保密要求。
 
 完整能力见下节；更多截图：[自选股](screenshots/watchlist.png) ·
 [四池配置](screenshots/pools.png) · [策略因子库](screenshots/factors.png) ·
@@ -41,6 +43,8 @@
 - **运维**：数据库每日热备与一键恢复、告警历史、操作审计、数据源熔断告警
 
 ## 架构一览
+
+![Stock Sentinel 架构图](docs/images/architecture.zh-CN.svg)
 
 ```text
 app/
@@ -99,9 +103,7 @@ python -m app.tools.cli.create_user alice
 ### 关于星耀数智（AmazingData）SDK
 
 `app/services/sources/amazingdata_source.py` 是星耀数智官方 SDK 的可选适配器。
-该 SDK 为商业授权、不在公共 PyPI，**本仓库不附带其 wheel**，删除
-`docker/Dockerfile.local` 中安装 wheels 的两行也不影响构建与运行——
-行情链路会自动降级到 腾讯 → 雪球 → 东财 → AkShare 兜底（SDK 导入为延迟加载，未安装时不影响其它数据源）。
+该 SDK 为商业授权、不在公共 PyPI，**本仓库不附带其 wheel**。当前 `docker/Dockerfile.local` 不安装私有 SDK；行情链路会自动降级到腾讯 → 雪球 → 东财 → AkShare 兜底（SDK 延迟加载，未安装时不影响其它数据源）。
 
 ## 开发与测试
 
@@ -121,8 +123,9 @@ python scripts/harden_secrets.py                   # 密钥泄露只读自检
 - 登录口令来自环境变量 `APP_PASSWORD`；会话为 HMAC 签名 Cookie，改口令即吊销全部旧会话
 - 登录失败全局计数 + 指数退避（5 次后 429），口令校验在线程池执行
 - 敏感配置（模型 Key、钉钉 Webhook、雪球 Cookie）建议全部走环境变量；`scripts/harden_secrets.py` 可只读自检仓库中是否有密钥残留
-- 默认纯 HTTP，对外暴露请自行加反向代理 + HTTPS
+- 默认纯 HTTP，对外暴露请自行加反向代理 + HTTPS，限制访问权限；Docker Compose 默认发布 8888 端口。
+- 交易记账及纪律规则是本地决策支持，不等同于券商端委托拦截或自动下单。交易数据、行情可用性及回测结果存在限制，第三方数据须遵守相应授权与留存条款；AI 结论需人工核验。
 
-## License
+## 许可
 
 [MIT](LICENSE)
