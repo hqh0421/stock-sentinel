@@ -1,5 +1,7 @@
 # Contributing to Stock Sentinel
 
+**English** | [简体中文](#贡献说明)
+
 Thanks for your interest in this project. It is a self-hosted A-share monitoring and
 decision-support tool. Please read this before opening an issue or pull request.
 
@@ -7,8 +9,7 @@ decision-support tool. Please read this before opening an issue or pull request.
 
 ## Scope: what contributions fit
 
-The product's differentiator is **discipline enforcement** — rules that block an
-out-of-discipline trade before it happens and let you audit adherence afterward.
+The product's differentiator is **discipline enforcement** — rules that gate local trade-journal entries and let users review adherence afterward; they do not block brokerage orders.
 Contributions that strengthen this core are most welcome:
 
 - Correctness of the trading gate, four-pool allocation, or adherence ledger
@@ -22,14 +23,13 @@ principles in the project docs for the full boundary.
 
 ## Development self-check
 
-The project venv is Python 3.11 and intentionally has no test framework installed —
-tests use the standard library `unittest`. From the repo root:
+Use Python 3.11 and install dependencies in an isolated virtual environment: `python -m pip install -r requirements.txt`. Tests use the standard library `unittest`. From the repo root:
 
 ```bash
 # 1. Compile check
 python -m compileall -q app tests scripts
 
-# 2. Frontend syntax (Node 18+)
+# 2. Frontend syntax (Node 20 (used in CI))
 for f in frontend/*.js; do node --check "$f"; done
 
 # 3. Secret-leak self-check (read-only, never prints secret values)
@@ -40,7 +40,7 @@ python scripts/harden_secrets.py
 for f in tests/test_*.py; do python -m unittest "tests.$(basename "$f" .py)"; done
 ```
 
-The same four checks run automatically in `.github/workflows/ci.yml` on push and PR.
+The checked-in `.github/workflows/ci.yml` defines these four checks for push and PR events; verify the actual run status.
 
 **Never point `APP_DB_PATH` at a real database while testing.** `tests/__init__.py`
 redirects it to a temp dir at import time and asserts isolation. Any manual
@@ -72,21 +72,42 @@ include the test that proves it.
 4. CI must be green. Maintainers review for correctness against the discipline
    invariants (single source of truth, gate wiring, no look-ahead) before merge.
 
-## External PR flow (how we merge)
+## Contribution rights and scope
 
-- This public repository is a **sanitized mirror** with normal, append-only history.
-  The private development history lives in a separate repository. Accepted PRs are
-  merged here first (you keep the merge credit), then a maintainer cherry-picks the
-  merge commit into the internal repository.
-- Do not edit generated/sanitized-only files (`README.md`, `docs/`, `config/*.json`,
-  `screenshots/`) — they are produced from internal sources and will be overwritten
-  on the next sync. Keep PRs to source code, tests, and shared config.
-- Do not include real API keys, cookies, webhook URLs, or personal holdings in any
-  commit, issue, or PR. `scripts/harden_secrets.py` and the pre-commit hook will
-  reject obvious cases; the rest is on you.
+Use the public default branch and keep PRs focused on source, tests, shared configuration or documentation. Never submit real API keys, cookies, webhook URLs, personal holdings, private databases or restricted market data. Only contribute material you have the right to submit under the project's [MIT license](LICENSE), and identify third-party material and its applicable terms.
+
+Respect the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Reporting bugs
 
 Open an issue with: reproduction steps, expected vs actual behavior, Python/Node
 version, OS, and whether you ran from source or the portable package. For
-security issues, follow `SECURITY.md` instead of a public issue.
+security issues, follow [SECURITY.md](SECURITY.md) instead of a public issue.
+
+
+---
+
+# 贡献说明
+
+[English](#contributing-to-stock-sentinel) | **简体中文**
+
+Stock Sentinel 是自托管 A 股监控与决策支持工具，仅供学习研究，不构成投资建议。欢迎改进本地交易记账纪律门禁（不拦截券商委托）、四池分配、回测真实性（防止未来信息泄漏）、行情降级可观测性、测试与文档。不要加入保证收益、选股推荐或个性化投资建议。
+
+## 开发自检
+
+Python 3.11，隔离虚拟环境安装 `python -m pip install -r requirements.txt`，前端语法检查使用 Node 20（与 CI 一致）。
+
+```bash
+python -m compileall -q app tests scripts
+for f in frontend/*.js; do node --check "$f"; done
+python scripts/harden_secrets.py
+for f in tests/test_*.py; do python -m unittest "tests.$(basename "$f" .py)"; done
+```
+
+测试使用标准库 unittest，按模块执行以避免已知跨模块状态泄漏。公开工作流 [CI](.github/workflows/ci.yml) 定义了 master 的 push 和 PR 事件触发的上述检查，请核实实际运行状态。绝不要将 `APP_DB_PATH` 指向真实数据库；手工导入 `app.main` 前先设置独立临时路径。
+
+## 提交与贡献授权
+
+以公开 `master` 分出主题分支，保持变更聚焦，使用清晰的提交主题（例如 `fix(backtest): count limit-up days as unfilled`），PR 说明改动、目的、验证结果和未验证事项，关联相关 Issue。请确保有权依据 [MIT](LICENSE) 贡献相关内容，并说明第三方材料来源及适用条款。
+
+禁止提交真实 API Key、Cookie、Webhook、个人持仓、私有数据库或受限行情。问题反馈附版本、环境、预期/实际行为和合成最小复现；漏洞按[安全政策](SECURITY.md)私密报告。请遵守[行为准则](CODE_OF_CONDUCT.md)。

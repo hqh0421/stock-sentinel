@@ -168,3 +168,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 ## License
 
 The public project code is licensed under [MIT](LICENSE). Market data, commercial SDKs and model APIs have their own terms and access requirements.
+
+## Community
+
+[Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md)

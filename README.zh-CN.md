@@ -129,3 +129,7 @@ python scripts/harden_secrets.py                   # 密钥泄露只读自检
 ## 许可
 
 当前公开项目代码采用 [MIT](LICENSE) 许可证。行情数据、商业 SDK 与模型 API 适用各自的使用条款及访问要求。
+
+## 参与项目
+
+[贡献指南](CONTRIBUTING.md) · [安全政策](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md)
