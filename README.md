@@ -19,14 +19,14 @@ with their respective services.
 > The screenshots are sanitized examples of the current UI, which is shown in Chinese.
 > They contain no real holdings, watchlists, accounts or secrets.
 
-## Try it in five minutes
+## First-run walkthrough
 
 1. Download `stock-sentinel-portable-win64-*.zip` from [Releases](https://github.com/hqh0421/stock-sentinel/releases).
-   Extract it and double-click `start_portable.bat`; no Python or Docker installation is required.
+    If a portable release is available for your platform, extract it and double-click `start_portable.bat`; no Python or Docker installation is required.
 2. On the first run, a random login password is displayed in the console. Open the
    extracted directory's `.env` file with a text editor if you want to change it.
 3. Open `http://localhost:8888/`, sign in, and view the overview dashboard. Add
-   an A-share symbol such as `600519.SH` under Watchlist.
+   an A-share symbol under Watchlist.
 4. Configure the four allocation pools for your holdings. Your own position rules
    become a discipline gate on local trade journaling.
 5. To review trades with AI, set your own LLM API key in System Settings or supply it
@@ -41,12 +41,11 @@ See the feature list below. More screenshots: [Watchlist](screenshots/watchlist.
 
 ## Features
 
-- **Live quotes:** automatic fallback from Tencent to Xueqiu, Eastmoney, AkShare
-  snapshots, and optional AmazingData, with circuit breaking and service-health indicators.
+- **Market quotes:** provider selection and fallback based on the requested instrument and frequency; adapters include Tencent, Xueqiu, Eastmoney, AkShare and optional AmazingData. Availability and freshness vary by source.
 - **Watchlist management:** groups, notes, live quote tables, intraday mini-charts,
   and a stock-details drawer with candles, indicators, holdings and strategy signals.
 - **Monitoring and notifications:** server-side scheduling during trading sessions;
-  notifications work with the browser closed. DingTalk, Feishu, WeCom and email
+  the scheduler can continue when the browser is closed, provided the server remains running. DingTalk, Feishu, WeCom and email
   are optional and disabled by default. AI review can be applied before sending signals.
 - **Strategies and backtesting:** AST-allowlisted expressions; factor analysis
   (IC/ICIR, stratified backtests and out-of-sample walk-forward testing);
@@ -59,7 +58,7 @@ See the feature list below. More screenshots: [Watchlist](screenshots/watchlist.
   services, six scenarios (analysis advisor, signal review, post-market review,
   sell-decision review, strategy diagnosis and portfolio risk), and streaming
   SSE tool-call traces. Buy/sell analysis requires evidence before conclusions.
-- **Multi-user:** isolated watchlists, holdings, transactions, settings and strategies
+- **Multiple local accounts:** per-user watchlists, holdings, transactions, settings and strategies
   in SQLite; global failed-login counters and exponential backoff.
 - **Operations:** daily hot backups and one-click restore, alert history, operation
   audit and alerts for data-source circuit breakers.
@@ -154,15 +153,13 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## Security and research boundaries
 
-- The password comes from the `APP_PASSWORD` environment variable; sessions are
-  HMAC-signed cookies. Changing the password invalidates previous sessions.
-- Global failed-login counters and exponential backoff (HTTP 429 after five
-  failures); password validation runs in a thread pool.
+- `APP_PASSWORD` initializes the admin account; sessions use HMAC-signed cookies. Account passwords can be managed through authenticated account controls.
+- Failed-login counters and exponential backoff provide login-abuse mitigation; password validation runs in a thread pool.
 - Prefer environment variables for sensitive configuration (model keys, DingTalk
   webhooks, Xueqiu cookies). `scripts/harden_secrets.py` performs a read-only
   repository self-check without printing secrets.
 - The default service is HTTP. If exposing it, use a reverse proxy with HTTPS,
-  restrict access, and note that the Docker Compose configuration publishes port 8888.
+  restrict access, and enable secure session cookies. The supplied Docker Compose configuration publishes port 8888 on all host interfaces by default; for local-only use, bind it to 127.0.0.1 or restrict it with the host firewall.
 - The journal's discipline gate is local decision support, not brokerage-side order
   blocking or automated trading. Data completeness, market-feed availability, and
   backtest results are limited. Respect third-party data authorization and retention
@@ -170,4 +167,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 
-[MIT](LICENSE)
+The public project code is licensed under [MIT](LICENSE). Market data, commercial SDKs and model APIs have their own terms and access requirements.
